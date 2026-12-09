@@ -1,0 +1,21 @@
+[Unit]
+Description=spool Analytics & Cost Forecast Dashboard
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sub2api
+Group=sub2api
+WorkingDirectory=/opt/spool-analytics
+EnvironmentFile=/opt/spool-analytics/.env
+ExecStart=/opt/spool-analytics/spool-analytics
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadOnlyPaths=/opt/spool-analytics
+
+[Install]
+WantedBy=multi-user.target
