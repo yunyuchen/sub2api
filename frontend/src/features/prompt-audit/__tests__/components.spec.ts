@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import EndpointPool from '../components/EndpointPool.vue'
 import PolicyPanel from '../components/PolicyPanel.vue'
 import EventWorkspace from '../components/EventWorkspace.vue'
@@ -13,6 +13,9 @@ vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return { ...actual, useI18n: () => ({ locale: { value: 'en' }, t: (key: string, params?: Record<string, unknown>) => key.replace(/\{(\w+)\}/g, (_, token) => String(params?.[token] ?? `{${token}}`)) }) }
 })
+
+const apiMocks = vi.hoisted(() => ({ searchUsers: vi.fn(), getUser: vi.fn() }))
+vi.mock('../api', () => ({ promptAuditAPI: apiMocks, default: apiMocks }))
 
 const DialogStub = defineComponent({ props: ['show', 'title'], emits: ['close'], template: '<div v-if="show" data-test="dialog"><slot /><slot name="footer" /></div>' })
 const PaginationStub = defineComponent({ props: ['total', 'page', 'pageSize'], emits: ['update:page', 'update:pageSize'], template: '<div data-test="pagination" />' })
@@ -68,7 +71,7 @@ describe('Prompt Audit components', () => {
   it('supports group search, stale configured groups, nine scanners, and bounded worker inputs', async () => {
     const draft: PromptAuditDraft = {
       enabled: true, blocking_enabled: false, blocking_latest_turn_only: false, store_pass_events: false, effective_mode: 'async_audit', strategy: 'priority',
-      worker_count: 4, queue_capacity: 100, scanners: SCANNER_CATALOG.map((item) => item.id), all_groups: false, group_ids: [1, 99],
+      worker_count: 4, queue_capacity: 100, scanners: SCANNER_CATALOG.map((item) => item.id), all_groups: false, group_ids: [1, 99], user_ids: [],
       endpoints: [endpoint()], config_version: 1, updated_at: '', updated_by: 0, change_summary: '',
     }
     const wrapper = mount(PolicyPanel, {
@@ -82,6 +85,35 @@ describe('Prompt Audit components', () => {
     await wrapper.get('[aria-label="admin.promptAudit.policy.workerCount"]').setValue('6')
     const emitted = wrapper.emitted('update:draft')?.at(-1)?.[0] as PromptAuditDraft
     expect(emitted.worker_count).toBe(6)
+  })
+
+  it('selects, resolves, and removes individual users in the audit scope', async () => {
+    apiMocks.getUser.mockImplementation(async (id: number) => (id === 12 ? { id: 12, email: 'sun@example.test', username: 'sunjin', status: 'active' } : null))
+    apiMocks.searchUsers.mockResolvedValue([{ id: 30, email: 'li@example.test', username: 'li', status: 'active' }])
+    const draft: PromptAuditDraft = {
+      enabled: true, blocking_enabled: false, blocking_latest_turn_only: false, store_pass_events: true, effective_mode: 'async_audit', strategy: 'priority',
+      worker_count: 4, queue_capacity: 100, scanners: SCANNER_CATALOG.map((item) => item.id), all_groups: false, group_ids: [], user_ids: [12, 404],
+      endpoints: [endpoint()], config_version: 1, updated_at: '', updated_by: 0, change_summary: '',
+    }
+    const wrapper = mount(PolicyPanel, { props: { draft, groups: [] } })
+    await flushPromises()
+    expect(apiMocks.getUser).toHaveBeenCalledWith(12)
+    expect(apiMocks.getUser).toHaveBeenCalledWith(404)
+    expect(wrapper.text()).toContain('sun@example.test (sunjin)')
+    expect(wrapper.text()).toContain('admin.promptAudit.policy.missingUsers: 404')
+
+    await wrapper.get('[aria-label="admin.promptAudit.policy.searchUsers"]').setValue('li')
+    await vi.waitFor(() => expect(apiMocks.searchUsers).toHaveBeenCalledWith('li', expect.anything()))
+    await flushPromises()
+    expect(wrapper.text()).toContain('li@example.test')
+    await wrapper.get('input[aria-label="admin.promptAudit.policy.selectUser"]').setValue(true)
+    expect((wrapper.emitted('update:draft')?.at(-1)?.[0] as PromptAuditDraft).user_ids).toEqual([12, 30, 404])
+
+    await wrapper.findAll('button[aria-label="admin.promptAudit.policy.removeUser"]')[0].trigger('click')
+    expect((wrapper.emitted('update:draft')?.at(-1)?.[0] as PromptAuditDraft).user_ids).toEqual([404])
+
+    await wrapper.findAll('input[name="prompt-audit-scope"]')[0].trigger('change')
+    expect(wrapper.emitted('update:draft')?.at(-1)?.[0]).toMatchObject({ all_groups: true, group_ids: [], user_ids: [] })
   })
 
   it('keeps identity fields separate, supports selection, and opens filter deletion from the toolbar', async () => {

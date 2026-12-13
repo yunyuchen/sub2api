@@ -316,6 +316,30 @@ func TestEnqueuerSkipsOffOutOfScopeAndNoText(t *testing.T) {
 	}
 }
 
+func TestEnqueuerAuditsSelectedUserOutsideSelectedGroups(t *testing.T) {
+	cfg := asyncConfig()
+	cfg.AllGroups = false
+	cfg.GroupIDs = []int64{9}
+	cfg.UserIDs = []int64{12}
+	groupID := int64(13)
+
+	selected := asyncRequest()
+	selected.UserID = 12
+	selected.GroupID = &groupID
+	repo := &fakeJobRepository{createJob: &Job{ID: 46}}
+	payload := &fakePayloadStore{values: map[int64]string{}}
+	require.NoError(t, NewEnqueuer(&fakeConfigStore{cfg: cfg, active: true}, repo, payload).Enqueue(context.Background(), selected))
+	require.Equal(t, int64(12), repo.createdSnapshot.UserID)
+	require.Equal(t, 1, repo.createdSnapshot.MessageCount)
+
+	other := asyncRequest()
+	other.UserID = 13
+	other.GroupID = &groupID
+	skipped := &fakeJobRepository{createJob: &Job{ID: 47}}
+	require.NoError(t, NewEnqueuer(&fakeConfigStore{cfg: cfg, active: true}, skipped, &fakePayloadStore{values: map[int64]string{}}).Enqueue(context.Background(), other))
+	require.Zero(t, skipped.createdSnapshot.MessageCount)
+}
+
 func TestEnqueuerRecordsAcceptedDroppedAndSkippedMetrics(t *testing.T) {
 	t.Run("accepted increments enqueued", func(t *testing.T) {
 		metrics := NewAtomicMetrics()

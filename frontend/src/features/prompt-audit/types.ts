@@ -32,6 +32,7 @@ export interface PromptAuditConfig {
   scanners: string[]
   all_groups: boolean
   group_ids: number[]
+  user_ids: number[]
   endpoints: PromptAuditEndpoint[]
   config_version: number
   updated_at: string
@@ -55,6 +56,7 @@ export interface PromptAuditUpdateRequest {
   scanners: string[]
   all_groups: boolean
   group_ids: number[]
+  user_ids: number[]
   endpoints: Array<{
     id: string
     name: string
@@ -236,6 +238,13 @@ export interface PromptAuditGroup {
   name: string
   status: 'active' | 'inactive'
   platform: string
+}
+
+export interface PromptAuditUser {
+  id: number
+  email: string
+  username: string
+  status: string
 }
 
 export interface PromptLoadErrors {

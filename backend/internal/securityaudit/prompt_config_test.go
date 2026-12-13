@@ -438,6 +438,7 @@ func TestUpdateConfigStrictBoundsAndKnownValues(t *testing.T) {
 		{name: "unknown scanner", mutate: func(req *UpdateConfigRequest) { req.Scanners = []string{"made_up"} }, reason: "prompt_audit_invalid_scanner"},
 		{name: "group required", mutate: func(req *UpdateConfigRequest) { req.AllGroups = false; req.GroupIDs = nil }, reason: "prompt_audit_groups_required"},
 		{name: "group positive", mutate: func(req *UpdateConfigRequest) { req.AllGroups = false; req.GroupIDs = []int64{0} }, reason: "prompt_audit_invalid_group"},
+		{name: "user positive", mutate: func(req *UpdateConfigRequest) { req.AllGroups = false; req.GroupIDs = nil; req.UserIDs = []int64{-3} }, reason: "prompt_audit_invalid_user"},
 		{name: "timeout low", mutate: func(req *UpdateConfigRequest) { req.Endpoints[0].TimeoutMS = MinTimeoutMS - 1 }, reason: "prompt_audit_invalid_timeout"},
 		{name: "timeout high", mutate: func(req *UpdateConfigRequest) { req.Endpoints[0].TimeoutMS = MaxTimeoutMS + 1 }, reason: "prompt_audit_invalid_timeout"},
 		{name: "input low", mutate: func(req *UpdateConfigRequest) { req.Endpoints[0].InputLimit = MinInputLimit - 1 }, reason: "prompt_audit_invalid_input_limit"},
@@ -448,6 +449,7 @@ func TestUpdateConfigStrictBoundsAndKnownValues(t *testing.T) {
 			req := valid
 			req.Scanners = append([]string(nil), valid.Scanners...)
 			req.GroupIDs = append([]int64(nil), valid.GroupIDs...)
+			req.UserIDs = append([]int64(nil), valid.UserIDs...)
 			req.Endpoints = append([]UpdateEndpoint(nil), valid.Endpoints...)
 			tt.mutate(&req)
 			err := validateUpdateConfigRequest(req)
@@ -455,6 +457,69 @@ func TestUpdateConfigStrictBoundsAndKnownValues(t *testing.T) {
 			require.Equal(t, tt.reason, infraerrors.Reason(err))
 		})
 	}
+}
+
+func TestUpdateConfigAcceptsUserOnlyScope(t *testing.T) {
+	req := promptAuditUpdateRequest(1, 1, "")
+	req.AllGroups = false
+	req.GroupIDs = nil
+	req.UserIDs = []int64{12}
+	require.NoError(t, validateUpdateConfigRequest(req))
+}
+
+func TestStorageConfigUserScopeRoundTrip(t *testing.T) {
+	legacy, err := ParseStorageConfig(`{"enabled":false,"all_groups":false,"group_ids":[3],"config_version":2}`)
+	require.NoError(t, err)
+	require.NotNil(t, legacy.UserIDs, "legacy configs must expose an empty, non-null user list")
+	require.Empty(t, legacy.UserIDs)
+	require.Equal(t, "[]", marshalJSONString(t, PublicFromStorage(legacy, true, nil).UserIDs))
+
+	storage, err := ParseStorageConfig(`{"enabled":false,"all_groups":false,"group_ids":[],"user_ids":[30,12,12,0,-1],"config_version":3}`)
+	require.NoError(t, err)
+	require.Equal(t, []int64{12, 30}, storage.UserIDs)
+
+	active, err := ActiveFromStorage(storage, true, prefixEncryptor{})
+	require.NoError(t, err)
+	require.Equal(t, []int64{12, 30}, active.UserIDs)
+	require.Equal(t, []int64{12, 30}, PublicFromStorage(storage, true, nil).UserIDs)
+
+	_, err = ParseStorageConfig(`{"enabled":false,"all_groups":false,"group_ids":[],"user_ids":[],"config_version":3}`)
+	require.Error(t, err)
+	require.Equal(t, "prompt_audit_groups_required", infraerrors.Reason(err))
+}
+
+func TestActiveConfigIncludesRequestUnionsGroupsAndUsers(t *testing.T) {
+	group := func(id int64) *int64 { return &id }
+	scoped := ActiveConfig{AllGroups: false, GroupIDs: []int64{5, 9}, UserIDs: []int64{12, 40}}
+	userOnly := ActiveConfig{AllGroups: false, UserIDs: []int64{12}}
+	tests := []struct {
+		name    string
+		cfg     ActiveConfig
+		groupID *int64
+		userID  int64
+		want    bool
+	}{
+		{name: "all groups", cfg: ActiveConfig{AllGroups: true}, groupID: nil, userID: 0, want: true},
+		{name: "group selected", cfg: scoped, groupID: group(9), userID: 77, want: true},
+		{name: "user selected outside groups", cfg: scoped, groupID: group(13), userID: 40, want: true},
+		{name: "user selected without group", cfg: scoped, groupID: nil, userID: 12, want: true},
+		{name: "neither selected", cfg: scoped, groupID: group(13), userID: 77, want: false},
+		{name: "user only scope matches user", cfg: userOnly, groupID: group(13), userID: 12, want: true},
+		{name: "user only scope skips others", cfg: userOnly, groupID: group(13), userID: 13, want: false},
+		{name: "anonymous user never matches user scope", cfg: userOnly, groupID: nil, userID: 0, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, tt.cfg.IncludesRequest(tt.groupID, tt.userID))
+		})
+	}
+}
+
+func marshalJSONString(t *testing.T, value any) string {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	require.NoError(t, err)
+	return string(raw)
 }
 
 // Regression coverage for issue #5732: refreshLoop reloads every 5s, so

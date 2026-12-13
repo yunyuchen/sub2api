@@ -22,6 +22,7 @@ const config = (): PromptAuditConfig => ({
   scanners: SCANNER_CATALOG.map((item) => item.id),
   all_groups: true,
   group_ids: [],
+  user_ids: [],
   endpoints: [{
     id: 'guard-1', name: 'Guard One', protocol: 'openai_compatible', base_url: 'http://127.0.0.1:8000',
     model: 'sileader/qwen3guard:0.6b', timeout_ms: 3000, input_limit: 4000, enabled: true,
@@ -35,8 +36,15 @@ const config = (): PromptAuditConfig => ({
 
 describe('Prompt Audit view model', () => {
   it('normalizes legacy null collections from the public config', () => {
-    const legacy = { ...config(), group_ids: null, scanners: null, endpoints: null } as unknown as PromptAuditConfig
-    expect(configToDraft(legacy)).toMatchObject({ group_ids: [], scanners: [], endpoints: [] })
+    const legacy = { ...config(), group_ids: null, user_ids: undefined, scanners: null, endpoints: null } as unknown as PromptAuditConfig
+    expect(configToDraft(legacy)).toMatchObject({ group_ids: [], user_ids: [], scanners: [], endpoints: [] })
+  })
+
+  it('sends sorted user scope only in selected mode', () => {
+    const draft = configToDraft({ ...config(), all_groups: false, group_ids: [], user_ids: [30, 12] })
+    expect(buildUpdateRequest(draft)).toMatchObject({ all_groups: false, group_ids: [], user_ids: [12, 30] })
+    draft.all_groups = true
+    expect(buildUpdateRequest(draft)).toMatchObject({ all_groups: true, group_ids: [], user_ids: [] })
   })
 
   it('models all nine official input scanners', () => {

@@ -5,6 +5,7 @@ import type {
   PromptAuditGroup,
   PromptAuditRuntime,
   PromptAuditUpdateRequest,
+  PromptAuditUser,
   PromptDeletePreview,
   PromptDeleteResult,
   PromptEventFilters,
@@ -103,6 +104,34 @@ export async function listGroups(): Promise<PromptAuditGroup[]> {
   return data
 }
 
+function toAuditUser(user: PromptAuditUser): PromptAuditUser {
+  return { id: user.id, email: user.email ?? '', username: user.username ?? '', status: user.status ?? '' }
+}
+
+// Searches users for the audit scope picker through the existing admin user
+// list endpoint (matches email / username / notes).
+export async function searchUsers(search: string, signal?: AbortSignal): Promise<PromptAuditUser[]> {
+  const { data } = await apiClient.get<{ items: PromptAuditUser[] }>('/admin/users', {
+    params: { page: 1, page_size: 20, search },
+    signal,
+  })
+  return (data?.items ?? []).map(toAuditUser)
+}
+
+// Loads one selected user so the picker can show who an ID refers to. Returns
+// null when the user no longer exists so the panel can flag stale IDs.
+export async function getUser(id: number): Promise<PromptAuditUser | null> {
+  try {
+    const { data } = await apiClient.get<PromptAuditUser>(`/admin/users/${id}`)
+    return data ? toAuditUser(data) : null
+  } catch (error) {
+    const status = (error as { status?: number; response?: { status?: number } })?.status
+      ?? (error as { response?: { status?: number } })?.response?.status
+    if (status === 404) return null
+    throw error
+  }
+}
+
 export const promptAuditAPI = {
   getConfig,
   updateConfig,
@@ -115,6 +144,8 @@ export const promptAuditAPI = {
   previewDelete,
   deleteEventsByFilter,
   listGroups,
+  searchUsers,
+  getUser,
 }
 
 export default promptAuditAPI

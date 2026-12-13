@@ -74,6 +74,7 @@ type storageConfig struct {
 	Scanners               []string          `json:"scanners"`
 	AllGroups              bool              `json:"all_groups"`
 	GroupIDs               []int64           `json:"group_ids"`
+	UserIDs                []int64           `json:"user_ids"`
 	Endpoints              []StorageEndpoint `json:"endpoints"`
 	ConfigVersion          int64             `json:"config_version"`
 	UpdatedAt              time.Time         `json:"updated_at"`
@@ -110,6 +111,7 @@ type ActiveConfig struct {
 	Scanners               []string
 	AllGroups              bool
 	GroupIDs               []int64
+	UserIDs                []int64
 	Endpoints              []ActiveEndpoint
 	ConfigVersion          int64
 	UpdatedAt              time.Time
@@ -142,6 +144,7 @@ type PublicConfig struct {
 	Scanners               []string         `json:"scanners"`
 	AllGroups              bool             `json:"all_groups"`
 	GroupIDs               []int64          `json:"group_ids"`
+	UserIDs                []int64          `json:"user_ids"`
 	Endpoints              []PublicEndpoint `json:"endpoints"`
 	ConfigVersion          int64            `json:"config_version"`
 	UpdatedAt              time.Time        `json:"updated_at"`
@@ -174,6 +177,7 @@ type UpdateConfigRequest struct {
 	Scanners               []string         `json:"scanners"`
 	AllGroups              bool             `json:"all_groups"`
 	GroupIDs               []int64          `json:"group_ids"`
+	UserIDs                []int64          `json:"user_ids"`
 	Endpoints              []UpdateEndpoint `json:"endpoints"`
 }
 
@@ -189,6 +193,7 @@ func DefaultStorageConfig() storageConfig {
 		Scanners:               append([]string(nil), AllScannerIDs...),
 		AllGroups:              true,
 		GroupIDs:               []int64{},
+		UserIDs:                []int64{},
 		Endpoints:              []StorageEndpoint{},
 		ConfigVersion:          1,
 	}
@@ -230,6 +235,7 @@ func normalizeStorageConfig(cfg *storageConfig) {
 	}
 	cfg.Scanners = canonicalScannerIDs(cfg.Scanners)
 	cfg.GroupIDs = canonicalInt64s(cfg.GroupIDs)
+	cfg.UserIDs = canonicalInt64s(cfg.UserIDs)
 	// Preserve an invalid blocking-without-audit combination so validation can
 	// reject it instead of silently changing administrator intent.
 	for i := range cfg.Endpoints {
@@ -267,8 +273,8 @@ func validateStorageConfig(cfg storageConfig) error {
 	if cfg.QueueCapacity < 1 || cfg.QueueCapacity > MaxQueueCapacity {
 		return infraerrors.BadRequest("prompt_audit_invalid_queue_capacity", "队列容量超出允许范围")
 	}
-	if !cfg.AllGroups && len(cfg.GroupIDs) == 0 {
-		return infraerrors.BadRequest("prompt_audit_groups_required", "指定分组模式至少需要选择一个分组")
+	if !cfg.AllGroups && len(cfg.GroupIDs) == 0 && len(cfg.UserIDs) == 0 {
+		return infraerrors.BadRequest("prompt_audit_groups_required", "指定范围模式至少需要选择一个分组或一名人员")
 	}
 	if len(cfg.Scanners) == 0 {
 		return infraerrors.BadRequest("prompt_audit_scanners_required", "至少需要启用一个风险分类")
@@ -324,12 +330,17 @@ func validateUpdateConfigRequest(req UpdateConfigRequest) error {
 		}
 	}
 	if !req.AllGroups {
-		if len(req.GroupIDs) == 0 {
-			return infraerrors.BadRequest("prompt_audit_groups_required", "指定分组模式至少需要选择一个分组")
+		if len(req.GroupIDs) == 0 && len(req.UserIDs) == 0 {
+			return infraerrors.BadRequest("prompt_audit_groups_required", "指定范围模式至少需要选择一个分组或一名人员")
 		}
 		for _, groupID := range req.GroupIDs {
 			if groupID <= 0 {
 				return infraerrors.BadRequest("prompt_audit_invalid_group", "提示词审计分组 ID 无效")
+			}
+		}
+		for _, userID := range req.UserIDs {
+			if userID <= 0 {
+				return infraerrors.BadRequest("prompt_audit_invalid_user", "提示词审计人员 ID 无效")
 			}
 		}
 	}
@@ -365,6 +376,24 @@ func (cfg ActiveConfig) IncludesGroup(groupID *int64) bool {
 	return i < len(cfg.GroupIDs) && cfg.GroupIDs[i] == *groupID
 }
 
+// IncludesUser reports whether userID is explicitly selected for auditing.
+// UserIDs is kept sorted by canonicalInt64s.
+func (cfg ActiveConfig) IncludesUser(userID int64) bool {
+	if userID <= 0 {
+		return false
+	}
+	i := sort.Search(len(cfg.UserIDs), func(i int) bool { return cfg.UserIDs[i] >= userID })
+	return i < len(cfg.UserIDs) && cfg.UserIDs[i] == userID
+}
+
+// IncludesRequest is the audit scope check used by the request path: a request
+// is audited when all groups are in scope, its group is selected, or its user
+// is selected. Group and user selections are a union, so an administrator can
+// audit specific people without moving them into a dedicated group.
+func (cfg ActiveConfig) IncludesRequest(groupID *int64, userID int64) bool {
+	return cfg.IncludesGroup(groupID) || cfg.IncludesUser(userID)
+}
+
 func (cfg ActiveConfig) EnabledEndpoints() []ActiveEndpoint {
 	result := make([]ActiveEndpoint, 0, len(cfg.Endpoints))
 	for _, ep := range cfg.Endpoints {
@@ -394,6 +423,7 @@ func PublicFromStorage(cfg storageConfig, riskControlEnabled bool, invalidTokenE
 	}
 	scanners := append([]string{}, cfg.Scanners...)
 	groupIDs := append([]int64{}, cfg.GroupIDs...)
+	userIDs := append([]int64{}, cfg.UserIDs...)
 	endpoints := make([]PublicEndpoint, 0, len(cfg.Endpoints))
 	for _, ep := range cfg.Endpoints {
 		hasToken := strings.TrimSpace(ep.TokenCiphertext) != ""
@@ -415,7 +445,7 @@ func PublicFromStorage(cfg storageConfig, riskControlEnabled bool, invalidTokenE
 		Enabled: cfg.Enabled, BlockingEnabled: cfg.BlockingEnabled, BlockingLatestTurnOnly: cfg.BlockingLatestTurnOnly, StorePassEvents: cfg.StorePassEvents,
 		EffectiveMode: active.EffectiveMode(), Strategy: cfg.Strategy, WorkerCount: cfg.WorkerCount,
 		QueueCapacity: cfg.QueueCapacity, Scanners: scanners, AllGroups: cfg.AllGroups,
-		GroupIDs: groupIDs, Endpoints: endpoints, ConfigVersion: cfg.ConfigVersion,
+		GroupIDs: groupIDs, UserIDs: userIDs, Endpoints: endpoints, ConfigVersion: cfg.ConfigVersion,
 		UpdatedAt: cfg.UpdatedAt, UpdatedBy: cfg.UpdatedBy, ChangeSummary: cfg.ChangeSummary,
 	}
 }
@@ -426,8 +456,8 @@ func ActiveFromStorage(cfg storageConfig, riskControlEnabled bool, encryptor Sec
 		BlockingLatestTurnOnly: cfg.BlockingLatestTurnOnly,
 		StorePassEvents:        cfg.StorePassEvents, Strategy: cfg.Strategy, WorkerCount: cfg.WorkerCount,
 		QueueCapacity: cfg.QueueCapacity, Scanners: append([]string(nil), cfg.Scanners...), AllGroups: cfg.AllGroups,
-		GroupIDs: append([]int64(nil), cfg.GroupIDs...), ConfigVersion: cfg.ConfigVersion,
-		UpdatedAt: cfg.UpdatedAt, UpdatedBy: cfg.UpdatedBy, ChangeSummary: cfg.ChangeSummary,
+		GroupIDs: append([]int64(nil), cfg.GroupIDs...), UserIDs: append([]int64(nil), cfg.UserIDs...),
+		ConfigVersion: cfg.ConfigVersion, UpdatedAt: cfg.UpdatedAt, UpdatedBy: cfg.UpdatedBy, ChangeSummary: cfg.ChangeSummary,
 		Endpoints: make([]ActiveEndpoint, 0, len(cfg.Endpoints)),
 	}
 	for _, ep := range cfg.Endpoints {
@@ -469,10 +499,15 @@ func changeSummary(cfg storageConfig) string {
 		AllGroups              bool   `json:"all_groups"`
 		GroupCount             int    `json:"group_count"`
 		GroupHash              string `json:"group_hash"`
-	}{cfg.Enabled, cfg.BlockingEnabled, cfg.BlockingLatestTurnOnly, cfg.StorePassEvents, len(cfg.Endpoints), len(cfg.Scanners), cfg.AllGroups, len(cfg.GroupIDs), ""}
+		UserCount              int    `json:"user_count"`
+		UserHash               string `json:"user_hash"`
+	}{cfg.Enabled, cfg.BlockingEnabled, cfg.BlockingLatestTurnOnly, cfg.StorePassEvents, len(cfg.Endpoints), len(cfg.Scanners), cfg.AllGroups, len(cfg.GroupIDs), "", len(cfg.UserIDs), ""}
 	rawGroups, _ := json.Marshal(cfg.GroupIDs)
 	digest := sha256.Sum256(rawGroups)
 	summary.GroupHash = hex.EncodeToString(digest[:])
+	rawUsers, _ := json.Marshal(cfg.UserIDs)
+	userDigest := sha256.Sum256(rawUsers)
+	summary.UserHash = hex.EncodeToString(userDigest[:])
 	raw, _ := json.Marshal(summary)
 	return string(raw)
 }
