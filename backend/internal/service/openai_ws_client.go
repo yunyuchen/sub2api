@@ -6,12 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	coderws "github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -81,6 +82,7 @@ func newDefaultOpenAIWSClientDialer() openAIWSClientDialer {
 type coderOpenAIWSClientDialer struct {
 	proxyMu      sync.Mutex
 	proxyClients map[string]*openAIWSProxyClientEntry
+	directClient *http.Client
 	proxyHits    atomic.Int64
 	proxyMisses  atomic.Int64
 }
@@ -138,6 +140,8 @@ func (d *coderOpenAIWSClientDialer) Dial(
 			return nil, 0, nil, err
 		}
 		opts.HTTPClient = proxyClient
+	} else if directClient := d.directHTTPClient(); directClient != nil {
+		opts.HTTPClient = directClient
 	}
 
 	conn, resp, err := coderws.Dial(ctx, targetURL, opts)
@@ -166,6 +170,27 @@ func (d *coderOpenAIWSClientDialer) Dial(
 	return wrapped, 0, respHeaders, nil
 }
 
+func (d *coderOpenAIWSClientDialer) directHTTPClient() *http.Client {
+	if d == nil {
+		return nil
+	}
+	d.proxyMu.Lock()
+	defer d.proxyMu.Unlock()
+	if d.directClient != nil {
+		return d.directClient
+	}
+	transport := &http.Transport{
+		MaxIdleConns:        openAIWSProxyTransportMaxIdleConns,
+		MaxIdleConnsPerHost: openAIWSProxyTransportMaxIdleConnsPerHost,
+		IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
+		TLSHandshakeTimeout: 10 * time.Second,
+		ForceAttemptHTTP2:   false,
+	}
+	_ = tlsfingerprint.ConfigureProxyTransport(transport, nil, tlsfingerprint.BuildFirefoxHTTP1Spec)
+	d.directClient = &http.Client{Transport: transport}
+	return d.directClient
+}
+
 func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client, error) {
 	if d == nil {
 		return nil, errors.New("openai ws dialer is nil")
@@ -174,7 +199,7 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 	if normalizedProxy == "" {
 		return nil, errors.New("proxy url is empty")
 	}
-	parsedProxyURL, err := url.Parse(normalizedProxy)
+	_, parsedProxyURL, err := proxyurl.Parse(normalizedProxy)
 	if err != nil {
 		return nil, fmt.Errorf("invalid proxy url: %w", err)
 	}
@@ -189,12 +214,14 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 	}
 	d.cleanupProxyClientsLocked(now)
 	transport := &http.Transport{
-		Proxy:               http.ProxyURL(parsedProxyURL),
 		MaxIdleConns:        openAIWSProxyTransportMaxIdleConns,
 		MaxIdleConnsPerHost: openAIWSProxyTransportMaxIdleConnsPerHost,
 		IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
 		TLSHandshakeTimeout: 10 * time.Second,
-		ForceAttemptHTTP2:   true,
+		ForceAttemptHTTP2:   false,
+	}
+	if err := tlsfingerprint.ConfigureProxyTransport(transport, parsedProxyURL, tlsfingerprint.BuildFirefoxHTTP1Spec); err != nil {
+		return nil, fmt.Errorf("configure ws proxy transport: %w", err)
 	}
 	client := &http.Client{Transport: transport}
 	d.proxyClients[normalizedProxy] = &openAIWSProxyClientEntry{

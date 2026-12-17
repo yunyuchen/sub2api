@@ -149,3 +149,62 @@ func TestGetSharedReqClient_ImpersonateUsesFirefoxFingerprint(t *testing.T) {
 	require.Contains(t, client.Headers.Get("User-Agent"), "Firefox/")
 	require.NotContains(t, client.Headers.Get("User-Agent"), "Chrome/")
 }
+
+func TestGetSharedReqClient_DisablesCookieJarAndIsolatesConnections(t *testing.T) {
+	sharedReqClients = sync.Map{}
+
+	shared, err := getSharedReqClient(reqClientOptions{
+		ProxyURL:    "socks5://127.0.0.1:1080",
+		Timeout:     5 * time.Second,
+		Impersonate: true,
+	})
+	require.NoError(t, err)
+	require.Nil(t, shared.GetClient().Jar, "shared req client must disable cookie jar to avoid cross-account cookie leakage")
+	require.True(t, shared.GetTransport().DisableKeepAlives, "account-agnostic shared client must disable keepalives")
+
+	acc1, err := getSharedReqClient(reqClientOptions{
+		ProxyURL:    "socks5://127.0.0.1:1080",
+		Timeout:     5 * time.Second,
+		Impersonate: true,
+		AccountID:   101,
+	})
+	require.NoError(t, err)
+	acc2, err := getSharedReqClient(reqClientOptions{
+		ProxyURL:    "socks5://127.0.0.1:1080",
+		Timeout:     5 * time.Second,
+		Impersonate: true,
+		AccountID:   102,
+	})
+	require.NoError(t, err)
+	require.NotSame(t, acc1, acc2, "different account IDs must not share req client")
+	require.Nil(t, acc1.GetClient().Jar)
+	require.False(t, acc1.GetTransport().DisableKeepAlives, "account-scoped client may safely reuse keepalive connections")
+}
+
+func TestGetSharedReqClient_TLSFingerprintOnlyPreservesHeaders(t *testing.T) {
+	sharedReqClients = sync.Map{}
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		create  func(string) (*req.Client, error)
+	}{
+		{name: "openai", timeout: 120 * time.Second, create: createOpenAIReqClient},
+		{name: "grok", timeout: 60 * time.Second, create: createGrokReqClient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plain, err := getSharedReqClient(reqClientOptions{
+				ProxyURL: "socks5://127.0.0.1:1080",
+				Timeout:  tc.timeout,
+			})
+			require.NoError(t, err)
+
+			client, err := tc.create("socks5://127.0.0.1:1080")
+			require.NoError(t, err)
+			require.NotSame(t, plain, client, "TLSFingerprintOnly client must not share cache entry with plain client")
+			require.Nil(t, client.GetClient().Jar)
+			require.True(t, client.GetTransport().DisableKeepAlives)
+			require.Empty(t, client.Headers.Get("User-Agent"), "TLSFingerprintOnly must not overwrite User-Agent")
+			require.Empty(t, client.Headers.Get("sec-fetch-mode"), "TLSFingerprintOnly must not inject browser sec-fetch headers")
+		})
+	}
+}

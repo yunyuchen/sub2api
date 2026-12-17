@@ -16,6 +16,7 @@ const (
 type httpUpstreamProfileContextKey struct{}
 type httpUpstreamDisableRedirectsContextKey struct{}
 type httpUpstreamPublicHostsOnlyContextKey struct{}
+type httpUpstreamBrowserTLSFingerprintContextKey struct{}
 
 // WithHTTPUpstreamProfile injects an upstream transport profile into ctx.
 func WithHTTPUpstreamProfile(ctx context.Context, profile HTTPUpstreamProfile) context.Context {
@@ -71,4 +72,18 @@ func WithHTTPUpstreamPublicHostsOnly(ctx context.Context) context.Context {
 
 func HTTPUpstreamPublicHostsOnly(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(httpUpstreamPublicHostsOnlyContextKey{}) == true
+}
+
+// WithHTTPUpstreamBrowserTLSFingerprint marks an HTTPS upstream request (such as
+// OpenAI / Grok OAuth traffic) to use a browser uTLS + HTTP/2 fingerprint transport
+// rather than Go's standard crypto/tls + http2 fingerprint, without modifying HTTP headers.
+func WithHTTPUpstreamBrowserTLSFingerprint(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, httpUpstreamBrowserTLSFingerprintContextKey{}, true)
+}
+
+func HTTPUpstreamBrowserTLSFingerprint(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(httpUpstreamBrowserTLSFingerprintContextKey{}) == true
 }

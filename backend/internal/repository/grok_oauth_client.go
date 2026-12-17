@@ -153,8 +153,9 @@ func (c *grokOAuthClient) ConvertSSOToBuild(ctx context.Context, ssoToken, proxy
 
 func createGrokReqClient(proxyURL string) (*req.Client, error) {
 	return getSharedReqClient(reqClientOptions{
-		ProxyURL: proxyURL,
-		Timeout:  60 * time.Second,
+		ProxyURL:           proxyURL,
+		Timeout:            60 * time.Second,
+		TLSFingerprintOnly: true,
 	})
 }
 

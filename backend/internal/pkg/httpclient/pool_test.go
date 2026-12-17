@@ -113,3 +113,45 @@ func TestValidatedTransport_ValidationErrorStopsRoundTrip(t *testing.T) {
 	require.ErrorIs(t, err, expectedErr)
 	require.Equal(t, int32(0), atomic.LoadInt32(&baseCalls))
 }
+
+func TestBuildClient_ProxySkipsLocalDNSValidation(t *testing.T) {
+	directClient, err := buildClient(Options{
+		Timeout:            time.Second,
+		ValidateResolvedIP: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, directClient)
+
+	proxyClient, err := buildClient(Options{
+		ProxyURL:           "socks5://127.0.0.1:1080",
+		Timeout:            time.Second,
+		ValidateResolvedIP: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, proxyClient)
+
+	// Unwrap servertiming wrapper by testing whether validateResolvedIP is invoked on a roundtrip.
+	originalValidate := validateResolvedIP
+	defer func() { validateResolvedIP = originalValidate }()
+
+	var validateCalls int32
+	validateResolvedIP = func(_ string) error {
+		atomic.AddInt32(&validateCalls, 1)
+		return errors.New("should not validate locally when proxied")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "https://api.anthropic.com/v1/messages", nil)
+	require.NoError(t, err)
+
+	// Direct client MUST hit validateResolvedIP and fail fast before dialing.
+	_, err = directClient.Do(req)
+	require.ErrorContains(t, err, "should not validate locally when proxied")
+	require.Equal(t, int32(1), atomic.LoadInt32(&validateCalls))
+
+	// Proxied client MUST NOT invoke local validateResolvedIP (fails on unreachable local proxy instead).
+	atomic.StoreInt32(&validateCalls, 0)
+	_, err = proxyClient.Do(req)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "should not validate locally when proxied")
+	require.Equal(t, int32(0), atomic.LoadInt32(&validateCalls))
+}

@@ -22,7 +22,9 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/imroc/req/v3"
 	"github.com/klauspost/compress/zstd"
+	utls "github.com/refraction-networking/utls"
 	"golang.org/x/mod/semver"
 	"golang.org/x/net/http2"
 
@@ -205,12 +207,21 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 		return nil, err
 	}
 	profile := service.HTTPUpstreamProfileDefault
+	useBrowserTLS := false
 	if req != nil {
 		profile = service.HTTPUpstreamProfileFromContext(req.Context())
+		useBrowserTLS = req.URL != nil && strings.EqualFold(req.URL.Scheme, "https") &&
+			service.HTTPUpstreamBrowserTLSFingerprint(req.Context())
 	}
 
 	// 获取或创建对应的客户端，并标记请求占用
-	entry, err := s.acquireClientWithProfile(proxyURL, accountID, accountConcurrency, profile)
+	var entry *upstreamClientEntry
+	var err error
+	if useBrowserTLS {
+		entry, err = s.acquireClientWithBrowserTLS(proxyURL, accountID, accountConcurrency, profile)
+	} else {
+		entry, err = s.acquireClientWithProfile(proxyURL, accountID, accountConcurrency, profile)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -702,6 +713,11 @@ func (s *httpUpstreamService) acquireClientWithProfile(proxyURL string, accountI
 	return s.getClientEntry(proxyURL, accountID, accountConcurrency, profile, true, true)
 }
 
+// acquireClientWithBrowserTLS 获取或创建带浏览器 uTLS + HTTP/2 指纹的客户端（用于 OpenAI/Grok OAuth 转发）。
+func (s *httpUpstreamService) acquireClientWithBrowserTLS(proxyURL string, accountID int64, accountConcurrency int, profile service.HTTPUpstreamProfile) (*upstreamClientEntry, error) {
+	return s.getClientEntryCore(proxyURL, accountID, accountConcurrency, profile, true, true, true)
+}
+
 // getOrCreateClient 获取或创建客户端
 // 根据隔离策略和参数决定缓存键，处理代理变更和配置变更
 //
@@ -725,6 +741,10 @@ func (s *httpUpstreamService) getOrCreateClient(proxyURL string, accountID int64
 // markInFlight=true 时会标记进行中请求，用于请求路径防止被淘汰
 // enforceLimit=true 时会限制客户端数量，超限且无法淘汰时返回错误
 func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, accountConcurrency int, profile service.HTTPUpstreamProfile, markInFlight bool, enforceLimit bool) (*upstreamClientEntry, error) {
+	return s.getClientEntryCore(proxyURL, accountID, accountConcurrency, profile, markInFlight, enforceLimit, false)
+}
+
+func (s *httpUpstreamService) getClientEntryCore(proxyURL string, accountID int64, accountConcurrency int, profile service.HTTPUpstreamProfile, markInFlight bool, enforceLimit bool, browserTLS bool) (*upstreamClientEntry, error) {
 	// 获取隔离模式
 	isolation := s.getIsolationMode()
 	// 标准化代理 URL 并解析
@@ -740,6 +760,10 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 	cacheKey := buildCacheKey(isolation, proxyKey, accountID, protocolMode)
 	// 构建连接池配置键（用于检测配置变更）
 	poolKey := buildPoolKey(settings, protocolMode)
+	if browserTLS {
+		cacheKey = "utlsh2:" + cacheKey
+		poolKey += ":utlsh2"
+	}
 
 	now := time.Now()
 	nowUnix := now.UnixNano()
@@ -782,12 +806,17 @@ func (s *httpUpstreamService) getClientEntry(proxyURL string, accountID int64, a
 	}
 
 	// 缓存未命中或需要重建，创建新客户端
-	transport, err := buildUpstreamTransport(settings, parsedProxy, protocolMode)
+	var rt http.RoundTripper
+	if browserTLS {
+		rt, err = buildUpstreamTransportWithBrowserTLS(settings, parsedProxy, protocolMode)
+	} else {
+		rt, err = buildUpstreamTransport(settings, parsedProxy, protocolMode)
+	}
 	if err != nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("build transport: %w", err)
 	}
-	client := &http.Client{Transport: transport}
+	client := &http.Client{Transport: rt}
 	if s.shouldValidateResolvedIP() {
 		client.CheckRedirect = s.redirectChecker
 	}
@@ -1425,6 +1454,52 @@ func buildUpstreamTransport(settings poolSettings, proxyURL *url.URL, protocolMo
 		return nil, err
 	}
 	return transport, nil
+}
+
+// buildUpstreamTransportWithBrowserTLS 构建同时伪装 TLS（uTLS Firefox 120）与 HTTP/2 帧指纹的
+// 上游 Transport，且不改写业务层的 HTTP 请求头（保留 Codex / Grok CLI 自身头信息）。
+// 支持 http / https / socks5 / socks5h 代理（均由代理端远程解析目标域名）与 SSE 流式响应。
+func buildUpstreamTransportWithBrowserTLS(settings poolSettings, proxyURL *url.URL, protocolMode string) (http.RoundTripper, error) {
+	rc := req.C().SetCookieJar(nil)
+	t := rc.GetTransport()
+	t.DisableAutoDecode()
+	t.DialContext = newUpstreamDialer().DialContext
+	t.TLSHandshakeTimeout = defaultUpstreamTLSHandshakeTimeout
+	t.MaxIdleConns = settings.maxIdleConns
+	t.MaxIdleConnsPerHost = settings.maxIdleConnsPerHost
+	t.MaxConnsPerHost = settings.maxConnsPerHost
+	t.IdleConnTimeout = settings.idleConnTimeout
+	t.ResponseHeaderTimeout = settings.responseHeaderTimeout
+
+	if proxyURL != nil {
+		t.SetProxy(http.ProxyURL(proxyURL))
+	}
+
+	forceH1 := protocolMode == upstreamProtocolModeOpenAIH1 || protocolMode == upstreamProtocolModeOpenAIH1Fallback
+	var specBuilder tlsfingerprint.SpecBuilder
+	if forceH1 {
+		specBuilder = tlsfingerprint.BuildFirefoxHTTP1Spec
+	} else {
+		specBuilder = func() (*utls.ClientHelloSpec, error) {
+			return tlsfingerprint.BuildFirefoxSpec(nil)
+		}
+		t.SetHTTP2SettingsFrame(firefoxH2Settings...)
+		t.SetHTTP2ConnectionFlow(12517377)
+		t.SetHTTP2PriorityFrames(firefoxH2PriorityFrames...)
+		t.SetHTTP2HeaderPriority(firefoxH2HeaderPriority)
+		if protocolMode == upstreamProtocolModeOpenAIH2 {
+			t.SetHTTP2ReadIdleTimeout(openAIHTTP2ReadIdleTimeout)
+			t.SetHTTP2PingTimeout(openAIHTTP2PingTimeout)
+		} else if protocolMode == upstreamProtocolModeLongStreamH2 {
+			t.SetHTTP2ReadIdleTimeout(longStreamHTTP2ReadIdleTimeout)
+			t.SetHTTP2PingTimeout(longStreamHTTP2PingTimeout)
+		}
+	}
+
+	t.SetTLSHandshake(func(ctx context.Context, addr string, plainConn net.Conn) (net.Conn, *tls.ConnectionState, error) {
+		return tlsfingerprint.HandshakeWithSpec(ctx, plainConn, addr, specBuilder)
+	})
+	return t, nil
 }
 
 // enableHTTP2KeepAlive 在 http.Transport 上显式配置 HTTP/2 并启用连接健康探测。

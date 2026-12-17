@@ -20,6 +20,11 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	if err := applyCodexRequestCompression(request, account); err != nil {
 		return nil, err
 	}
+	if account != nil && account.Type == AccountTypeOAuth && !HTTPUpstreamBrowserTLSFingerprint(request.Context()) {
+		// Preserve request pointer identity so callers/tests inspecting mutations
+		// made on the request (e.g., GetBody invalidation) observe them in place.
+		*request = *request.WithContext(WithHTTPUpstreamBrowserTLSFingerprint(request.Context()))
+	}
 	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 }
 
@@ -45,6 +50,9 @@ func (s *AccountTestService) doOpenAIAccountTestUpstream(
 			account.Concurrency,
 			s.tlsFPProfileService.ResolveTLSProfile(account),
 		)
+	}
+	if account != nil && account.Type == AccountTypeOAuth && !HTTPUpstreamBrowserTLSFingerprint(request.Context()) {
+		*request = *request.WithContext(WithHTTPUpstreamBrowserTLSFingerprint(request.Context()))
 	}
 	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 }

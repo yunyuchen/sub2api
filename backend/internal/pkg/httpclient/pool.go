@@ -90,7 +90,9 @@ func buildClient(opts Options) (*http.Client, error) {
 	}
 
 	var rt http.RoundTripper = transport
-	if opts.ValidateResolvedIP && !opts.AllowPrivateHosts {
+	// 走代理时目标域名由代理端远程解析（socks5h / HTTP CONNECT），
+	// 不再在宿主机本机调用 ValidateResolvedIP，避免本机 DNS 泄露及宿主机 DNS 污染导致误拒。
+	if opts.ValidateResolvedIP && !opts.AllowPrivateHosts && strings.TrimSpace(opts.ProxyURL) == "" {
 		rt = newValidatedTransport(transport)
 	}
 	rt = servertiming.WrapRoundTripper(rt)
