@@ -333,6 +333,7 @@ func anthropicAssistantToResponses(raw json.RawMessage) ([]ResponsesInputItem, e
 		}
 		items = append(items, ResponsesInputItem{
 			Type:             "reasoning",
+			Summary:          json.RawMessage("[]"),
 			EncryptedContent: sig,
 		})
 	}

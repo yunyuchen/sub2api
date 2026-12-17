@@ -194,8 +194,14 @@ func TestAnthropicToResponses_ThinkingSignatureBecomesReasoning(t *testing.T) {
 	require.GreaterOrEqual(t, len(items), 4)
 	assert.Equal(t, "reasoning", items[1].Type)
 	assert.Equal(t, "enc-rs-1", items[1].EncryptedContent)
+	assert.JSONEq(t, `[]`, string(items[1].Summary))
 	assert.Equal(t, "assistant", items[2].Role)
 	assert.Equal(t, "function_call", items[3].Type)
+	// Verify wire JSON always carries `"summary":[]` (required by OpenAI/xAI Responses decoders).
+	var rawItems []map[string]any
+	require.NoError(t, json.Unmarshal(resp.Input, &rawItems))
+	require.Contains(t, rawItems[1], "summary")
+	assert.Equal(t, []any{}, rawItems[1]["summary"])
 }
 
 func TestAnthropicToResponses_ForeignReasoningEnvelopePreservesToolHistory(t *testing.T) {

@@ -129,6 +129,12 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 			if content, exists := item["content"]; exists && content == nil {
 				delete(item, "content")
 			}
+			// xAI's ModelInput decoder requires `summary` (array) on every
+			// reasoning item; backfill `[]` when missing or non-array so
+			// replayed encrypted_content items do not fail with 422.
+			if summary, ok := item["summary"].([]any); !ok || summary == nil {
+				item["summary"] = []any{}
+			}
 		} else if itemType == "function_call" {
 			name := strings.TrimSpace(grokStringValue(item["name"]))
 			arguments := item["arguments"]

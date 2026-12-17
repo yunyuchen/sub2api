@@ -286,3 +286,20 @@ func TestGrokDecoderCompatibility422FailsOverWithoutCooldown(t *testing.T) {
 	require.False(t, isGrokDecoderCompatibilityError(http.StatusUnprocessableEntity, []byte(`{"error":"messages[1].content is required"}`)))
 	require.False(t, isGrokDecoderCompatibilityError(http.StatusBadRequest, body))
 }
+
+func TestSanitizeGrokResponsesModelInputBackfillsReasoningSummary(t *testing.T) {
+	body := []byte(`{
+		"input":[
+			{"type":"reasoning","encrypted_content":"enc-missing-summary"},
+			{"type":"reasoning","summary":null,"encrypted_content":"enc-null-summary"},
+			{"type":"reasoning","summary":[{"type":"summary_text","text":"keep"}],"encrypted_content":"enc-with-summary"}
+		]}`)
+
+	patched, err := sanitizeGrokResponsesModelInput(body)
+	require.NoError(t, err)
+	require.Equal(t, "[]", gjson.GetBytes(patched, "input.0.summary").Raw)
+	require.Equal(t, "enc-missing-summary", gjson.GetBytes(patched, "input.0.encrypted_content").String())
+	require.Equal(t, "[]", gjson.GetBytes(patched, "input.1.summary").Raw)
+	require.Equal(t, "enc-null-summary", gjson.GetBytes(patched, "input.1.encrypted_content").String())
+	require.Equal(t, "keep", gjson.GetBytes(patched, "input.2.summary.0.text").String())
+}

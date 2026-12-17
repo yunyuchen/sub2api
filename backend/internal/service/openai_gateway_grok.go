@@ -506,7 +506,11 @@ func trimGrokInvalidEncryptedContentRetryBody(body []byte) ([]byte, bool, error)
 	if err := decoder.Decode(&requestBody); err != nil {
 		return nil, false, err
 	}
-	if !trimOpenAIEncryptedReasoningItems(requestBody) {
+	changed := trimOpenAIEncryptedReasoningItems(requestBody)
+	if dropEmptyGrokReplayReasoning(requestBody) {
+		changed = true
+	}
+	if !changed {
 		return body, false, nil
 	}
 
