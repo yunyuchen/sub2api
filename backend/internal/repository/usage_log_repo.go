@@ -148,6 +148,10 @@ type usageLogRepository struct {
 	bestEffortBatchOnce sync.Once
 	bestEffortBatchCh   chan usageLogBestEffortRequest
 	bestEffortRecent    *gocache.Cache
+
+	leaderboardExclusionMu        sync.RWMutex
+	leaderboardExclusionRules     []leaderboardExclusionRule
+	leaderboardExclusionExpiresAt time.Time
 }
 
 func NewUsageLogRepository(client *dbent.Client, sqlDB *sql.DB) service.UsageLogRepository {

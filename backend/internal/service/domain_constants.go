@@ -544,6 +544,12 @@ const (
 	// Default "off"; read fail-closed (missing/invalid values fall back to "off").
 	SettingKeyLeaderboardMode = "leaderboard_mode"
 
+	// SettingKeyLeaderboardExclusionRules stores an optional JSON array of
+	// user-scoped exclusion rules (user_id + platforms/model_prefixes/group_ids)
+	// that omit matching usage_logs rows from leaderboard aggregations without
+	// affecting billing or usage history.
+	SettingKeyLeaderboardExclusionRules = "leaderboard_exclusion_rules"
+
 	// LeaderboardModeOff/Anonymous/Named are the only accepted mode values.
 	LeaderboardModeOff       = "off"
 	LeaderboardModeAnonymous = "anonymous"

@@ -411,6 +411,7 @@ func ProvideLeaderboardSnapshotService(
 	svc := NewLeaderboardSnapshotService(usageLogRepo, cache, timingWheel)
 	svc.SetLeaderLock(lockCache, db)
 	svc.Start()
+	svc.TriggerAsyncRebuild()
 	return svc
 }
 

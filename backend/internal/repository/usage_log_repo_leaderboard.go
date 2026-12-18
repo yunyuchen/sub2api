@@ -3,13 +3,216 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 )
+
+const leaderboardExclusionCacheTTL = 30 * time.Second
+
+// leaderboardExclusionRule 描述一条用户维度的排行榜排除规则：仅在排行榜查询中过滤
+// 匹配的 usage_logs 行（按 user_id 匹配，且命中 platforms / model_prefixes / group_ids 任一条件），
+// 不影响真实计费、余额或历史用量明细。
+type leaderboardExclusionRule struct {
+	UserID        int64    `json:"user_id"`
+	Platforms     []string `json:"platforms,omitempty"`
+	ModelPrefixes []string `json:"model_prefixes,omitempty"`
+	GroupIDs      []int64  `json:"group_ids,omitempty"`
+}
+
+func parseLeaderboardExclusionRules(raw string) []leaderboardExclusionRule {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	var parsed []leaderboardExclusionRule
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return nil
+	}
+	out := make([]leaderboardExclusionRule, 0, len(parsed))
+	for _, item := range parsed {
+		if item.UserID <= 0 {
+			continue
+		}
+		rule := leaderboardExclusionRule{
+			UserID:        item.UserID,
+			Platforms:     normalizeLeaderboardExclusionStrings(item.Platforms),
+			ModelPrefixes: normalizeLeaderboardExclusionStrings(item.ModelPrefixes),
+			GroupIDs:      normalizeLeaderboardExclusionIDs(item.GroupIDs),
+		}
+		// 至少必须配置一项作用域条件，避免残缺规则误排除整个用户。
+		if len(rule.Platforms) == 0 && len(rule.ModelPrefixes) == 0 && len(rule.GroupIDs) == 0 {
+			continue
+		}
+		out = append(out, rule)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeLeaderboardExclusionStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		norm := strings.ToLower(strings.TrimSpace(value))
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeLeaderboardExclusionIDs(values []int64) []int64 {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(values))
+	out := make([]int64, 0, len(values))
+	for _, value := range values {
+		if value <= 0 {
+			continue
+		}
+		if _, dup := seen[value]; dup {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (r *usageLogRepository) loadLeaderboardExclusionRules(ctx context.Context) []leaderboardExclusionRule {
+	if r == nil || r.sql == nil {
+		return nil
+	}
+	now := time.Now()
+	r.leaderboardExclusionMu.RLock()
+	if now.Before(r.leaderboardExclusionExpiresAt) {
+		cached := r.leaderboardExclusionRules
+		r.leaderboardExclusionMu.RUnlock()
+		return cached
+	}
+	r.leaderboardExclusionMu.RUnlock()
+
+	var raw string
+	err := scanSingleRow(
+		ctx,
+		r.sql,
+		"SELECT value FROM settings WHERE key = $1 LIMIT 1",
+		[]any{service.SettingKeyLeaderboardExclusionRules},
+		&raw,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			r.leaderboardExclusionMu.Lock()
+			r.leaderboardExclusionRules = nil
+			r.leaderboardExclusionExpiresAt = time.Now().Add(leaderboardExclusionCacheTTL)
+			r.leaderboardExclusionMu.Unlock()
+		}
+		return nil
+	}
+	rules := parseLeaderboardExclusionRules(raw)
+	r.leaderboardExclusionMu.Lock()
+	r.leaderboardExclusionRules = rules
+	r.leaderboardExclusionExpiresAt = time.Now().Add(leaderboardExclusionCacheTTL)
+	r.leaderboardExclusionMu.Unlock()
+	return rules
+}
+
+func (r *usageLogRepository) appendLeaderboardExclusionFilter(
+	ctx context.Context,
+	args []any,
+	accountsAlias string,
+) (string, []any) {
+	rules := r.loadLeaderboardExclusionRules(ctx)
+	return buildLeaderboardExclusionSQL(rules, args, accountsAlias)
+}
+
+// buildLeaderboardExclusionSQL 生成可拼接在 `WHERE ...` 之后的 AND 条件及对应参数。
+// 无规则时返回空串与原 args，保持默认 SQL 计划完全不变；全部子条件用 COALESCE 规避 SQL 三值逻辑 NULL。
+func buildLeaderboardExclusionSQL(
+	rules []leaderboardExclusionRule,
+	args []any,
+	accountsAlias string,
+) (string, []any) {
+	if len(rules) == 0 {
+		return "", args
+	}
+	clauses := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		if rule.UserID <= 0 || (len(rule.Platforms) == 0 && len(rule.ModelPrefixes) == 0 && len(rule.GroupIDs) == 0) {
+			continue
+		}
+		args = append(args, rule.UserID)
+		userArg := len(args)
+
+		matchers := make([]string, 0, 3)
+		if len(rule.ModelPrefixes) > 0 {
+			args = append(args, pq.Array(rule.ModelPrefixes))
+			prefArg := len(args)
+			matchers = append(matchers, fmt.Sprintf(
+				"EXISTS (SELECT 1 FROM unnest($%d::text[]) AS pref WHERE strpos(LOWER(ul.model), pref) = 1 OR strpos(LOWER(COALESCE(ul.upstream_model, '')), pref) = 1)",
+				prefArg,
+			))
+		}
+		if len(rule.Platforms) > 0 {
+			args = append(args, pq.Array(rule.Platforms))
+			platArg := len(args)
+			if accountsAlias != "" {
+				matchers = append(matchers, fmt.Sprintf(
+					"COALESCE(LOWER(%s.platform) = ANY($%d::text[]), FALSE)",
+					accountsAlias,
+					platArg,
+				))
+			} else {
+				matchers = append(matchers, fmt.Sprintf(
+					"EXISTS (SELECT 1 FROM accounts excl_a WHERE excl_a.id = ul.account_id AND LOWER(excl_a.platform) = ANY($%d::text[]))",
+					platArg,
+				))
+			}
+		}
+		if len(rule.GroupIDs) > 0 {
+			args = append(args, pq.Array(rule.GroupIDs))
+			groupArg := len(args)
+			matchers = append(matchers, fmt.Sprintf(
+				"COALESCE(ul.group_id = ANY($%d::bigint[]), FALSE)",
+				groupArg,
+			))
+		}
+		clauses = append(clauses, fmt.Sprintf(
+			"NOT (ul.user_id = $%d AND COALESCE((%s), FALSE))",
+			userArg,
+			strings.Join(matchers, " OR "),
+		))
+	}
+	if len(clauses) == 0 {
+		return "", args
+	}
+	return "\n\t\t  AND " + strings.Join(clauses, "\n\t\t  AND "), args
+}
 
 // leaderboardTopModelsFallbackLimit 是调用方没给条数时的兜底：两处调用（今日模型热度 Top 8、
 // 本人模型偏好 Top 5）都显式传入条数，这里只防 limit <= 0。
@@ -69,6 +272,8 @@ func (r *usageLogRepository) AggregateLeaderboardWindows(ctx context.Context, to
 	// MUST NOT 直接对 UTC 取小时——那会让非 UTC 站点的夜猫子整整错位若干小时。
 	nightHourExpr := "EXTRACT(HOUR FROM ul.created_at AT TIME ZONE $6::text) < " + strconv.Itoa(leaderboardNightHourEnd)
 	const mediaExpr = "(COALESCE(ul.image_count, 0) > 0 OR COALESCE(ul.video_count, 0) > 0)"
+	args := []any{todayStart, weekStart, monthStart, scanStart, yesterdayStart, resolveUsageStatsTimezone()}
+	exclSQL, args := r.appendLeaderboardExclusionFilter(ctx, args, "")
 	query := `
 		SELECT
 			ul.user_id,
@@ -116,11 +321,11 @@ func (r *usageLogRepository) AggregateLeaderboardWindows(ctx context.Context, to
 		INNER JOIN users u ON u.id = ul.user_id
 		WHERE ul.created_at >= $4
 		  AND u.status <> 'disabled'
-		  AND u.deleted_at IS NULL
+		  AND u.deleted_at IS NULL` + exclSQL + `
 		GROUP BY ul.user_id
 	`
 
-	rows, err := r.sql.QueryContext(ctx, query, todayStart, weekStart, monthStart, scanStart, yesterdayStart, resolveUsageStatsTimezone())
+	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -192,6 +397,8 @@ func (r *usageLogRepository) LeaderboardTopModelsToday(ctx context.Context, toda
 	if limit <= 0 {
 		limit = leaderboardTopModelsFallbackLimit
 	}
+	args := []any{todayStart, todayEnd, limit}
+	exclSQL, args := r.appendLeaderboardExclusionFilter(ctx, args, "")
 	query := `
 		WITH per_model AS (
 			SELECT
@@ -200,7 +407,7 @@ func (r *usageLogRepository) LeaderboardTopModelsToday(ctx context.Context, toda
 			FROM usage_logs ul
 			WHERE ul.created_at >= $1
 			  AND ul.created_at < $2
-			  AND ` + usageLogSuccessFilterUL + `
+			  AND ` + usageLogSuccessFilterUL + exclSQL + `
 			GROUP BY ul.model
 		)
 		SELECT
@@ -212,7 +419,7 @@ func (r *usageLogRepository) LeaderboardTopModelsToday(ctx context.Context, toda
 		LIMIT $3
 	`
 
-	sqlRows, err := r.sql.QueryContext(ctx, query, todayStart, todayEnd, limit)
+	sqlRows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -244,19 +451,21 @@ func (r *usageLogRepository) LeaderboardTopModelsToday(ctx context.Context, toda
 //
 // 只在重建时对选中的那一个用户查一次：这条按 (user_id, model) 的聚合 MUST NOT 进请求路径。
 func (r *usageLogRepository) LeaderboardDominantModel(ctx context.Context, userID int64, start, end time.Time) (string, error) {
+	args := []any{userID, start, end}
+	exclSQL, args := r.appendLeaderboardExclusionFilter(ctx, args, "")
 	query := `
 		SELECT ul.model
 		FROM usage_logs ul
 		WHERE ul.user_id = $1
 		  AND ul.created_at >= $2
 		  AND ul.created_at < $3
-		  AND ` + usageLogSuccessFilterUL + `
+		  AND ` + usageLogSuccessFilterUL + exclSQL + `
 		GROUP BY ul.model
 		ORDER BY COUNT(*) DESC, ul.model ASC
 		LIMIT 1
 	`
 	var model string
-	if err := scanSingleRow(ctx, r.sql, query, []any{userID, start, end}, &model); err != nil {
+	if err := scanSingleRow(ctx, r.sql, query, args, &model); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", nil
 		}
@@ -413,6 +622,8 @@ func (r *usageLogRepository) LeaderboardUserModelBreakdown(ctx context.Context, 
 	if len(userIDs) == 0 {
 		return []usagestats.LeaderboardUserModelUsageRow{}, nil
 	}
+	args := []any{pq.Array(userIDs), start, end}
+	exclSQL, args := r.appendLeaderboardExclusionFilter(ctx, args, "")
 	query := `
 		SELECT
 			ul.user_id,
@@ -422,11 +633,11 @@ func (r *usageLogRepository) LeaderboardUserModelBreakdown(ctx context.Context, 
 		WHERE ul.user_id = ANY($1)
 		  AND ul.created_at >= $2
 		  AND ul.created_at < $3
-		  AND ` + usageLogSuccessFilterUL + `
+		  AND ` + usageLogSuccessFilterUL + exclSQL + `
 		GROUP BY ul.user_id, ul.model
 		ORDER BY ul.user_id ASC, successful_requests DESC, ul.model ASC
 	`
-	rows, err := r.sql.QueryContext(ctx, query, pq.Array(userIDs), start, end)
+	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -458,6 +669,8 @@ func (r *usageLogRepository) LeaderboardUserModelBreakdown(ctx context.Context, 
 // 用 INNER JOIN accounts 而不是渠道监控那样的 LEFT JOIN：账号已被删掉的日志没有平台可归，
 // 不该凑出一个空平台分类（design D22），这与聚合 SQL 对孤儿日志的处理是同一条规则。
 func (r *usageLogRepository) LeaderboardPlatformsToday(ctx context.Context, todayStart, todayEnd time.Time) (rows []usagestats.LeaderboardPlatformUsageRow, total int64, err error) {
+	args := []any{todayStart, todayEnd}
+	exclSQL, args := r.appendLeaderboardExclusionFilter(ctx, args, "a")
 	query := `
 		WITH per_platform AS (
 			SELECT
@@ -467,7 +680,7 @@ func (r *usageLogRepository) LeaderboardPlatformsToday(ctx context.Context, toda
 			INNER JOIN accounts a ON a.id = ul.account_id
 			WHERE ul.created_at >= $1
 			  AND ul.created_at < $2
-			  AND ` + usageLogSuccessFilterUL + `
+			  AND ` + usageLogSuccessFilterUL + exclSQL + `
 			GROUP BY a.platform
 		)
 		SELECT
@@ -477,7 +690,7 @@ func (r *usageLogRepository) LeaderboardPlatformsToday(ctx context.Context, toda
 		FROM per_platform
 		ORDER BY successful_requests DESC, platform ASC
 	`
-	sqlRows, err := r.sql.QueryContext(ctx, query, todayStart, todayEnd)
+	sqlRows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -560,6 +773,8 @@ func (r *usageLogRepository) LeaderboardViewerModels(ctx context.Context, userID
 	if limit <= 0 {
 		limit = leaderboardTopModelsFallbackLimit
 	}
+	args := []any{userID, start, end, limit}
+	exclSQL, args := r.appendLeaderboardExclusionFilter(ctx, args, "")
 	query := `
 		WITH per_model AS (
 			SELECT
@@ -569,7 +784,7 @@ func (r *usageLogRepository) LeaderboardViewerModels(ctx context.Context, userID
 			WHERE ul.user_id = $1
 			  AND ul.created_at >= $2
 			  AND ul.created_at < $3
-			  AND ` + usageLogSuccessFilterUL + `
+			  AND ` + usageLogSuccessFilterUL + exclSQL + `
 			GROUP BY ul.model
 		)
 		SELECT
@@ -580,7 +795,7 @@ func (r *usageLogRepository) LeaderboardViewerModels(ctx context.Context, userID
 		ORDER BY successful_requests DESC, model ASC
 		LIMIT $4
 	`
-	sqlRows, err := r.sql.QueryContext(ctx, query, userID, start, end, limit)
+	sqlRows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, err
 	}

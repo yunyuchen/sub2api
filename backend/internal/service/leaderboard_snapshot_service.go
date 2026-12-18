@@ -291,6 +291,14 @@ func (s *LeaderboardSnapshotService) Stop() {
 	s.timingWheel.Cancel(leaderboardSnapshotTimingWheelKey)
 }
 
+// TriggerAsyncRebuild 在后台异步触发一轮快照重建（遵守 running 守卫与选主锁，不阻塞调用方）。
+func (s *LeaderboardSnapshotService) TriggerAsyncRebuild() {
+	if s == nil || s.repo == nil || s.cache == nil {
+		return
+	}
+	go s.runScheduledRebuild()
+}
+
 func (s *LeaderboardSnapshotService) runScheduledRebuild() {
 	if !atomic.CompareAndSwapInt32(&s.running, 0, 1) {
 		return
