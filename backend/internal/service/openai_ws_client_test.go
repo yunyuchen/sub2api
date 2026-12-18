@@ -115,7 +115,7 @@ func TestCoderOpenAIWSClientConn_DoesNotSupportIdlePingWithoutReader(t *testing.
 	require.False(t, (&coderOpenAIWSClientConn{}).SupportsIdlePingWithoutReader())
 }
 
-func TestCoderOpenAIWSClientDialer_UsesUTLSForDirectAndProxy(t *testing.T) {
+func TestCoderOpenAIWSClientDialer_UsesStandardTLSWithProxySupport(t *testing.T) {
 	dialer := newDefaultOpenAIWSClientDialer()
 	impl, ok := dialer.(*coderOpenAIWSClientDialer)
 	require.True(t, ok)
@@ -124,20 +124,23 @@ func TestCoderOpenAIWSClientDialer_UsesUTLSForDirectAndProxy(t *testing.T) {
 	require.NotNil(t, direct)
 	directTr, ok := direct.Transport.(*http.Transport)
 	require.True(t, ok)
-	require.NotNil(t, directTr.DialTLSContext, "direct WS client must use uTLS DialTLSContext")
+	require.Nil(t, directTr.DialTLSContext, "direct WS client must use standard TLS rather than Firefox uTLS")
 	require.False(t, directTr.ForceAttemptHTTP2)
 
 	socksClient, err := impl.proxyHTTPClient("socks5://127.0.0.1:1080")
 	require.NoError(t, err)
 	socksTr, ok := socksClient.Transport.(*http.Transport)
 	require.True(t, ok)
-	require.NotNil(t, socksTr.DialTLSContext, "SOCKS5 WS proxy client must use uTLS DialTLSContext")
-	require.NotNil(t, socksTr.DialContext, "SOCKS5 WS proxy client must dial plain ws via SOCKS5")
+	require.Nil(t, socksTr.DialTLSContext, "SOCKS5 WS proxy client must use standard TLS")
+	require.NotNil(t, socksTr.DialContext, "SOCKS5 WS proxy client must dial via socks5h remote DNS")
 	require.Nil(t, socksTr.Proxy)
+	require.False(t, socksTr.ForceAttemptHTTP2)
 
 	httpClient, err := impl.proxyHTTPClient("http://127.0.0.1:8080")
 	require.NoError(t, err)
 	httpTr, ok := httpClient.Transport.(*http.Transport)
 	require.True(t, ok)
-	require.NotNil(t, httpTr.DialTLSContext, "HTTP WS proxy client must use uTLS DialTLSContext")
+	require.Nil(t, httpTr.DialTLSContext, "HTTP WS proxy client must use standard TLS")
+	require.NotNil(t, httpTr.Proxy)
+	require.False(t, httpTr.ForceAttemptHTTP2)
 }

@@ -20,9 +20,11 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	if err := applyCodexRequestCompression(request, account); err != nil {
 		return nil, err
 	}
-	if account != nil && account.Type == AccountTypeOAuth && !HTTPUpstreamBrowserTLSFingerprint(request.Context()) {
+	if account != nil && account.Platform == PlatformGrok && account.Type == AccountTypeOAuth && !HTTPUpstreamBrowserTLSFingerprint(request.Context()) {
 		// Preserve request pointer identity so callers/tests inspecting mutations
 		// made on the request (e.g., GetBody invalidation) observe them in place.
+		// Only Grok OAuth uses browser TLS/H2 transport; OpenAI OAuth sends
+		// codex_cli_rs headers and must not pair them with a Firefox TLS/H2 fingerprint.
 		*request = *request.WithContext(WithHTTPUpstreamBrowserTLSFingerprint(request.Context()))
 	}
 	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
@@ -51,7 +53,7 @@ func (s *AccountTestService) doOpenAIAccountTestUpstream(
 			s.tlsFPProfileService.ResolveTLSProfile(account),
 		)
 	}
-	if account != nil && account.Type == AccountTypeOAuth && !HTTPUpstreamBrowserTLSFingerprint(request.Context()) {
+	if account != nil && account.Platform == PlatformGrok && account.Type == AccountTypeOAuth && !HTTPUpstreamBrowserTLSFingerprint(request.Context()) {
 		*request = *request.WithContext(WithHTTPUpstreamBrowserTLSFingerprint(request.Context()))
 	}
 	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)

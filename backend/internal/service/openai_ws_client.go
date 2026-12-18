@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
 	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	coderws "github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -186,7 +186,6 @@ func (d *coderOpenAIWSClientDialer) directHTTPClient() *http.Client {
 		TLSHandshakeTimeout: 10 * time.Second,
 		ForceAttemptHTTP2:   false,
 	}
-	_ = tlsfingerprint.ConfigureProxyTransport(transport, nil, tlsfingerprint.BuildFirefoxHTTP1Spec)
 	d.directClient = &http.Client{Transport: transport}
 	return d.directClient
 }
@@ -220,7 +219,7 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 		TLSHandshakeTimeout: 10 * time.Second,
 		ForceAttemptHTTP2:   false,
 	}
-	if err := tlsfingerprint.ConfigureProxyTransport(transport, parsedProxyURL, tlsfingerprint.BuildFirefoxHTTP1Spec); err != nil {
+	if err := proxyutil.ConfigureTransportProxy(transport, parsedProxyURL); err != nil {
 		return nil, fmt.Errorf("configure ws proxy transport: %w", err)
 	}
 	client := &http.Client{Transport: transport}

@@ -183,28 +183,36 @@ func TestGetSharedReqClient_DisablesCookieJarAndIsolatesConnections(t *testing.T
 
 func TestGetSharedReqClient_TLSFingerprintOnlyPreservesHeaders(t *testing.T) {
 	sharedReqClients = sync.Map{}
-	for _, tc := range []struct {
-		name    string
-		timeout time.Duration
-		create  func(string) (*req.Client, error)
-	}{
-		{name: "openai", timeout: 120 * time.Second, create: createOpenAIReqClient},
-		{name: "grok", timeout: 60 * time.Second, create: createGrokReqClient},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			plain, err := getSharedReqClient(reqClientOptions{
-				ProxyURL: "socks5://127.0.0.1:1080",
-				Timeout:  tc.timeout,
-			})
-			require.NoError(t, err)
 
-			client, err := tc.create("socks5://127.0.0.1:1080")
-			require.NoError(t, err)
-			require.NotSame(t, plain, client, "TLSFingerprintOnly client must not share cache entry with plain client")
-			require.Nil(t, client.GetClient().Jar)
-			require.True(t, client.GetTransport().DisableKeepAlives)
-			require.Empty(t, client.Headers.Get("User-Agent"), "TLSFingerprintOnly must not overwrite User-Agent")
-			require.Empty(t, client.Headers.Get("sec-fetch-mode"), "TLSFingerprintOnly must not inject browser sec-fetch headers")
+	t.Run("grok keeps TLSFingerprintOnly without browser headers", func(t *testing.T) {
+		plain, err := getSharedReqClient(reqClientOptions{
+			ProxyURL: "socks5://127.0.0.1:1080",
+			Timeout:  60 * time.Second,
 		})
-	}
+		require.NoError(t, err)
+
+		client, err := createGrokReqClient("socks5://127.0.0.1:1080")
+		require.NoError(t, err)
+		require.NotSame(t, plain, client, "TLSFingerprintOnly client must not share cache entry with plain client")
+		require.Nil(t, client.GetClient().Jar)
+		require.True(t, client.GetTransport().DisableKeepAlives)
+		require.Empty(t, client.Headers.Get("User-Agent"), "TLSFingerprintOnly must not overwrite User-Agent")
+		require.Empty(t, client.Headers.Get("sec-fetch-mode"), "TLSFingerprintOnly must not inject browser sec-fetch headers")
+	})
+
+	t.Run("openai oauth avoids Firefox TLSFingerprintOnly while preserving cookie and keepalive isolation", func(t *testing.T) {
+		plain, err := getSharedReqClient(reqClientOptions{
+			ProxyURL: "socks5://127.0.0.1:1080",
+			Timeout:  120 * time.Second,
+		})
+		require.NoError(t, err)
+
+		client, err := createOpenAIReqClient("socks5://127.0.0.1:1080")
+		require.NoError(t, err)
+		require.Same(t, plain, client, "OpenAI OAuth req client must avoid Firefox TLS+H2 mismatch with codex_cli_rs headers")
+		require.Nil(t, client.GetClient().Jar)
+		require.True(t, client.GetTransport().DisableKeepAlives)
+		require.Empty(t, client.Headers.Get("User-Agent"))
+		require.Empty(t, client.Headers.Get("sec-fetch-mode"))
+	})
 }

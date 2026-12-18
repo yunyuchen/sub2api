@@ -30,16 +30,16 @@ func (u *captureBrowserTLSUpstream) DoWithTLS(req *http.Request, proxyURL string
 	return u.Do(req, proxyURL, accountID, accountConcurrency)
 }
 
-func TestDoOpenAIUpstream_SetsBrowserTLSFingerprintOnlyForOAuth(t *testing.T) {
+func TestDoOpenAIUpstream_SetsBrowserTLSFingerprintOnlyForGrokOAuth(t *testing.T) {
 	tests := []struct {
 		name    string
 		account *Account
 		wantFP  bool
 	}{
 		{
-			name:    "openai oauth enables browser TLS fingerprint",
+			name:    "openai oauth keeps standard transport to avoid Firefox-vs-codex_cli_rs mismatch",
 			account: &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1},
-			wantFP:  true,
+			wantFP:  false,
 		},
 		{
 			name:    "grok oauth enables browser TLS fingerprint",
@@ -71,16 +71,24 @@ func TestDoOpenAIUpstream_SetsBrowserTLSFingerprintOnlyForOAuth(t *testing.T) {
 	}
 }
 
-func TestDoOpenAIAccountTestUpstream_SetsBrowserTLSFingerprintOnlyForOAuth(t *testing.T) {
+func TestDoOpenAIAccountTestUpstream_SetsBrowserTLSFingerprintOnlyForGrokOAuth(t *testing.T) {
 	upstream := &captureBrowserTLSUpstream{}
 	svc := &AccountTestService{httpUpstream: upstream}
 
-	oauthReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", strings.NewReader(`{}`))
+	openaiOAuthReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", strings.NewReader(`{}`))
 	require.NoError(t, err)
-	resp, err := svc.doOpenAIAccountTestUpstream(oauthReq, "socks5://127.0.0.1:1080", &Account{ID: 10, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}, false)
+	resp, err := svc.doOpenAIAccountTestUpstream(openaiOAuthReq, "socks5://127.0.0.1:1080", &Account{ID: 10, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1}, false)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
-	require.Same(t, oauthReq, upstream.lastReq)
+	require.Same(t, openaiOAuthReq, upstream.lastReq)
+	require.False(t, HTTPUpstreamBrowserTLSFingerprint(upstream.lastReq.Context()))
+
+	grokOAuthReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://api.x.ai/v1/responses", strings.NewReader(`{}`))
+	require.NoError(t, err)
+	resp, err = svc.doOpenAIAccountTestUpstream(grokOAuthReq, "socks5://127.0.0.1:1080", &Account{ID: 12, Platform: PlatformGrok, Type: AccountTypeOAuth, Concurrency: 1}, false)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Same(t, grokOAuthReq, upstream.lastReq)
 	require.True(t, HTTPUpstreamBrowserTLSFingerprint(upstream.lastReq.Context()))
 
 	apiKeyReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://api.openai.com/v1/responses", strings.NewReader(`{}`))
