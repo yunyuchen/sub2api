@@ -306,9 +306,17 @@ func TestPatchGrokResponsesBodyNormalizesReasoningEffortAliases(t *testing.T) {
 		want          string
 	}{
 		{name: "minimal nested", body: `{"input":"hi","reasoning":{"effort":"minimal"}}`, upstreamModel: "grok-4.5", path: "reasoning.effort", want: "low"},
+		{name: "none stays none for 4.3", body: `{"input":"hi","reasoning":{"effort":"none"}}`, upstreamModel: "grok-4.3", path: "reasoning.effort", want: "none"},
+		{name: "none snake stays none for 4.3 latest", body: `{"input":"hi","reasoning_effort":"none"}`, upstreamModel: "grok-4.3-latest", path: "reasoning_effort", want: "none"},
+		{name: "none downgrades to low for 4.5", body: `{"input":"hi","reasoning":{"effort":"none"}}`, upstreamModel: "grok-4.5", path: "reasoning.effort", want: "low"},
+		{name: "none downgrades to low for 4.6", body: `{"input":"hi","reasoning":{"effort":"none"}}`, upstreamModel: "grok-4.6", path: "reasoning.effort", want: "low"},
+		{name: "none nested downgrades to low for 4.7", body: `{"input":"hi","reasoning":{"effort":"none"}}`, upstreamModel: "grok-4.7", path: "reasoning.effort", want: "low"},
+		{name: "none snake downgrades to low for prefixed 4.7", body: `{"input":"hi","reasoning_effort":"none"}`, upstreamModel: "xai/grok-4.7-latest", path: "reasoning_effort", want: "low"},
+		{name: "none downgrades to low for 4.20 reasoning", body: `{"input":"hi","reasoning":{"effort":"none"}}`, upstreamModel: "grok-4.20-0309-reasoning", path: "reasoning.effort", want: "low"},
 		{name: "xhigh stays high for 4.5", body: `{"input":"hi","reasoning_effort":"xhigh"}`, upstreamModel: "grok-4.5", path: "reasoning_effort", want: "high"},
 		{name: "xhigh nested for 4.6", body: `{"input":"hi","reasoning":{"effort":"xhigh"}}`, upstreamModel: "grok-4.6", path: "reasoning.effort", want: "xhigh"},
 		{name: "xhigh snake for 4.6 latest", body: `{"input":"hi","reasoning_effort":"xhigh"}`, upstreamModel: "grok-4.6-latest", path: "reasoning_effort", want: "xhigh"},
+		{name: "xhigh snake for 4.7", body: `{"input":"hi","reasoning_effort":"xhigh"}`, upstreamModel: "grok-4.7", path: "reasoning_effort", want: "xhigh"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -343,9 +351,38 @@ func TestNormalizeGrokChatReasoningEffort(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "xhigh", gjson.GetBytes(patched, "reasoning_effort").String())
 
+	patched, err = normalizeGrokChatReasoningEffort([]byte(`{"reasoning_effort":"none"}`), "grok-4.3")
+	require.NoError(t, err)
+	require.Equal(t, "none", gjson.GetBytes(patched, "reasoning_effort").String())
+
+	orig := []byte(`{"model":"grok-4.7","reasoning_effort":"none"}`)
+	origCopy := append([]byte(nil), orig...)
+	patched, err = normalizeGrokChatReasoningEffort(orig, "grok-4.7")
+	require.NoError(t, err)
+	require.Equal(t, "low", gjson.GetBytes(patched, "reasoning_effort").String())
+	require.Equal(t, origCopy, orig, "must not mutate caller buffer")
+
+	patched, err = normalizeGrokChatReasoningEffort([]byte(`{"reasoningEffort":"none"}`), "grok-4.6")
+	require.NoError(t, err)
+	require.Equal(t, "low", gjson.GetBytes(patched, "reasoning_effort").String())
+	require.False(t, gjson.GetBytes(patched, "reasoningEffort").Exists())
+
+	patched, err = normalizeGrokChatReasoningEffort([]byte(`{"reasoning_effort":"none"}`), "grok-4.5")
+	require.NoError(t, err)
+	require.Equal(t, "low", gjson.GetBytes(patched, "reasoning_effort").String())
+
 	patched, err = normalizeGrokChatReasoningEffort([]byte(`{"reasoning_effort":"high"}`), "grok-composer-2.5-fast")
 	require.NoError(t, err)
 	require.False(t, gjson.GetBytes(patched, "reasoning_effort").Exists())
+
+	patched, err = normalizeGrokChatReasoningEffort([]byte(`{"reasoning_effort":"none"}`), "grok-4.7-build-fast")
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(patched, "reasoning_effort").Exists())
+
+	untouched := []byte(`{"model":"grok-4.7","messages":[{"role":"user","content":"hi"}]}`)
+	patched, err = normalizeGrokChatReasoningEffort(untouched, "grok-4.7")
+	require.NoError(t, err)
+	require.Equal(t, untouched, patched)
 }
 
 func TestPatchGrokResponsesBodyDropsNestedUnsupportedFields(t *testing.T) {
@@ -2671,6 +2708,50 @@ func TestForwardAsChatCompletionsForGrokStreamingUsesRawXAIChatCompletions(t *te
 	require.NotNil(t, repo.updates[53][grokQuotaSnapshotExtraKey])
 }
 
+func TestForwardAsChatCompletionsForGrokNormalizesNoneReasoningEffortOnGrok47(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	body := []byte(`{"model":"deepseek-flash","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none","stream":false}`)
+	bodyCopy := append([]byte(nil), body...)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+
+	account := healthyGrokOAuthGatewayTestAccount(530, "access-token")
+	account.Credentials["model_mapping"] = map[string]any{
+		"deepseek-flash": "grok-4.7",
+	}
+	repo := &grokQuotaAccountRepo{
+		mockAccountRepoForPlatform: &mockAccountRepoForPlatform{
+			accountsByID: map[int64]*Account{530: account},
+		},
+	}
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"application/json"},
+			"X-Request-Id": []string{"chat-none-req"},
+		},
+		Body: io.NopCloser(strings.NewReader(`{"id":"chatcmpl_grok47","object":"chat.completion","model":"grok-4.7","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":6,"completion_tokens":2,"total_tokens":8}}`)),
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:               rawChatCompletionsTestConfig(),
+		httpUpstream:      upstream,
+		grokTokenProvider: NewGrokTokenProvider(repo, nil),
+		accountRepo:       repo,
+	}
+
+	result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
+	require.NoError(t, err)
+	require.Equal(t, xai.DefaultCLIBaseURL+"/chat/completions", upstream.lastReq.URL.String())
+	require.Equal(t, "grok-4.7", gjson.GetBytes(upstream.lastBody, "model").String())
+	require.Equal(t, "low", gjson.GetBytes(upstream.lastBody, "reasoning_effort").String())
+	require.NotNil(t, result.ReasoningEffort)
+	require.Equal(t, "low", *result.ReasoningEffort)
+	require.Equal(t, bodyCopy, body)
+}
+
 func TestForwardGrokResponsesNonStreamingUsesCacheIdentityAndCachedUsage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -2960,6 +3041,40 @@ func TestForwardAsAnthropicForGrokUsesXAIResponses(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), `"type":"message"`)
 	require.Equal(t, int64(3), gjson.Get(recorder.Body.String(), "usage.cache_read_input_tokens").Int())
 	require.Contains(t, recorder.Body.String(), "ok")
+}
+
+func TestForwardAsAnthropicForGrokNormalizesDisabledThinkingNoneOnGrok47(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	body := []byte(`{"model":"deepseek-flash","max_tokens":32,"stream":false,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+	c.Set("api_key", &APIKey{ID: 5409})
+
+	account := healthyGrokOAuthGatewayTestAccount(549, "access-token")
+	account.Credentials["model_mapping"] = map[string]any{
+		"deepseek-flash": "grok-4.7",
+	}
+	repo := &grokQuotaAccountRepo{
+		mockAccountRepoForPlatform: &mockAccountRepoForPlatform{
+			accountsByID: map[int64]*Account{549: account},
+		},
+	}
+	upstream := &httpUpstreamRecorder{resp: grokMessagesSSECompletedResponse("resp_grok47_none", 0)}
+	svc := &OpenAIGatewayService{
+		httpUpstream:      upstream,
+		grokTokenProvider: NewGrokTokenProvider(repo, nil),
+		accountRepo:       repo,
+	}
+
+	result, err := svc.ForwardAsAnthropic(context.Background(), c, account, body, "", "")
+	require.NoError(t, err)
+	require.Equal(t, xai.DefaultCLIBaseURL+"/responses", upstream.lastReq.URL.String())
+	require.Equal(t, "grok-4.7", gjson.GetBytes(upstream.lastBody, "model").String())
+	require.Equal(t, "low", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
+	require.NotNil(t, result.ReasoningEffort)
+	require.Equal(t, "low", *result.ReasoningEffort)
 }
 
 func TestForwardAsAnthropicForGrokFunctionToolUsesCacheCapableMixedRoute(t *testing.T) {

@@ -706,22 +706,27 @@ func normalizeGrokResponsesReasoningEffort(body []byte, upstreamModel string) ([
 }
 
 func normalizeGrokChatReasoningEffort(body []byte, upstreamModel string) ([]byte, error) {
+	hasSnake := gjson.GetBytes(body, "reasoning_effort").Exists()
+	hasCamel := gjson.GetBytes(body, "reasoningEffort").Exists()
+	if !hasSnake && !hasCamel {
+		return body, nil
+	}
 	raw := strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
 	if raw == "" {
 		raw = strings.TrimSpace(gjson.GetBytes(body, "reasoningEffort").String())
 	}
 	normalized, keep := normalizeGrokReasoningEffortValue(raw, upstreamModel)
 	keep = keep && grokSupportsReasoningEffort(upstreamModel)
-	out := body
+	out := append([]byte(nil), body...)
 	var err error
-	if gjson.GetBytes(out, "reasoningEffort").Exists() {
+	if hasCamel {
 		out, err = sjson.DeleteBytes(out, "reasoningEffort")
 		if err != nil {
 			return nil, err
 		}
 	}
 	if !keep {
-		if gjson.GetBytes(out, "reasoning_effort").Exists() {
+		if hasSnake {
 			out, err = sjson.DeleteBytes(out, "reasoning_effort")
 		}
 		return out, err
@@ -733,7 +738,12 @@ func normalizeGrokChatReasoningEffort(body []byte, upstreamModel string) ([]byte
 func normalizeGrokReasoningEffortValue(raw, model string) (string, bool) {
 	value := strings.NewReplacer("-", "", "_", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(raw)))
 	switch value {
-	case "none", "low", "medium", "high":
+	case "none":
+		if grokSupportsNoneReasoningEffort(model) {
+			return "none", true
+		}
+		return "low", true
+	case "low", "medium", "high":
 		return value, true
 	case "minimal":
 		return "low", true
@@ -747,6 +757,14 @@ func normalizeGrokReasoningEffortValue(raw, model string) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// grokSupportsNoneReasoningEffort reports whether the model accepts
+// reasoning_effort="none". Only Grok 4.3 supports disabling reasoning;
+// Grok 4.5/4.6/4.7 and older reasoning models reject "none" with HTTP 400.
+func grokSupportsNoneReasoningEffort(model string) bool {
+	model = strings.ToLower(xai.StripGrokProviderPrefix(strings.TrimSpace(model)))
+	return model == "grok-4.3" || model == "grok-4.3-latest"
 }
 
 // GrokSupportsXHighReasoningEffort reports whether the model advertises and
