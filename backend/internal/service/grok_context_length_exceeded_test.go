@@ -158,3 +158,86 @@ func TestOpenAIAccountInputTooLargeTagIsNotRemapped(t *testing.T) {
 	require.NotEqual(t, "context_length_exceeded", gjson.Get(rec.Body.String(), "error.code").String())
 	require.Empty(t, rec.Header().Get("x-grok-context-window"))
 }
+
+func TestNewGrokContextLengthFailoverError(t *testing.T) {
+	t.Run("non-pool context returns nil", func(t *testing.T) {
+		got := newGrokContextLengthFailoverError(context.Background(), http.StatusBadRequest, nil, []byte(grokInputTooLargeBody))
+		require.Nil(t, got)
+	})
+
+	t.Run("single-platform grok pool returns nil", func(t *testing.T) {
+		ctx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformGrok})
+		got := newGrokContextLengthFailoverError(ctx, http.StatusBadRequest, nil, []byte(grokInputTooLargeBody))
+		require.Nil(t, got)
+	})
+
+	t.Run("multi-platform pool with alternative already denied returns nil", func(t *testing.T) {
+		ctx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformDeepseek, PlatformGrok})
+		ctx = WithCompositePoolDeniedPlatforms(ctx, []string{PlatformDeepseek})
+		got := newGrokContextLengthFailoverError(ctx, http.StatusBadRequest, nil, []byte(grokInputTooLargeBody))
+		require.Nil(t, got)
+	})
+
+	t.Run("generic 400 inside multi-platform pool returns nil", func(t *testing.T) {
+		ctx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformDeepseek, PlatformGrok})
+		got := newGrokContextLengthFailoverError(ctx, http.StatusBadRequest, nil, []byte(grokGenericInvalidArgumentBody))
+		require.Nil(t, got)
+	})
+
+	t.Run("multi-platform pool returns non-penalizing compatibility failover", func(t *testing.T) {
+		ctx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformDeepseek, PlatformGrok})
+		got := newGrokContextLengthFailoverError(ctx, http.StatusBadRequest, nil, []byte(grokInputTooLargeBody))
+		require.NotNil(t, got)
+		require.Equal(t, http.StatusBadRequest, got.StatusCode)
+		require.Equal(t, http.StatusBadRequest, got.ClientStatusCode)
+		require.Equal(t, GatewayFailureStageRequestCompatibility, got.Stage)
+		require.Equal(t, GatewayFailureScopeProvider, got.Scope)
+		require.Equal(t, GrokContextLengthExceededReason, got.Reason)
+		require.True(t, got.ShouldRetryNextAccount())
+		require.False(t, got.ShouldReportAccountScheduleFailure())
+		require.False(t, got.RetryableOnSameAccount)
+		require.Equal(t, "The prompt is too long for this model's context window (612345 tokens > 500000 tokens)", got.ClientMessage)
+		require.Equal(t, "500000", got.ResponseHeaders.Get(GrokContextWindowHeader))
+	})
+
+	t.Run("upstream window header wins in failover error", func(t *testing.T) {
+		ctx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformDeepseek, PlatformGrok})
+		headers := http.Header{GrokContextWindowHeader: []string{"2000000"}}
+		got := newGrokContextLengthFailoverError(ctx, http.StatusBadRequest, headers, []byte(grokInputTooLargeBody))
+		require.NotNil(t, got)
+		require.Equal(t, "2000000", got.ResponseHeaders.Get(GrokContextWindowHeader))
+	})
+}
+
+func TestGrokFailoverOpenAIUpstreamHTTPErrorContextLengthInCompositePool(t *testing.T) {
+	account := &Account{ID: 8244, Name: "grok-pool", Platform: PlatformGrok, Type: AccountTypeOAuth}
+	resp := newOpenAIUpstreamErrorResponse(http.StatusBadRequest, grokInputTooLargeBody)
+
+	t.Run("without composite pool does not failover", func(t *testing.T) {
+		repo := &grokQuotaAccountRepo{}
+		svc := &OpenAIGatewayService{accountRepo: repo}
+		c, _ := newOpenAIUpstreamErrorTestContext(t)
+
+		got := svc.failoverOpenAIUpstreamHTTPError(context.Background(), c, account, resp, []byte(grokInputTooLargeBody), "input_too_large", "grok-4.7")
+		require.Nil(t, got)
+		require.Zero(t, repo.tempUnschedCalls)
+		require.Zero(t, repo.rateLimitedCalls)
+		require.Zero(t, repo.updateCalls)
+	})
+
+	t.Run("with multi-platform composite pool returns compatibility failover without cooldown", func(t *testing.T) {
+		repo := &grokQuotaAccountRepo{}
+		svc := &OpenAIGatewayService{accountRepo: repo}
+		c, _ := newOpenAIUpstreamErrorTestContext(t)
+		ctx := WithCompositeCandidatePlatforms(context.Background(), []string{PlatformDeepseek, PlatformGrok})
+
+		got := svc.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, []byte(grokInputTooLargeBody), "input_too_large", "grok-4.7")
+		require.NotNil(t, got)
+		require.Equal(t, GrokContextLengthExceededReason, got.Reason)
+		require.False(t, got.ShouldReportAccountScheduleFailure())
+		require.Equal(t, "500000", got.ResponseHeaders.Get(GrokContextWindowHeader))
+		require.Zero(t, repo.tempUnschedCalls)
+		require.Zero(t, repo.rateLimitedCalls)
+		require.Zero(t, repo.updateCalls)
+	})
+}

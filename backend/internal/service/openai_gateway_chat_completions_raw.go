@@ -240,8 +240,9 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
 		if account.Platform == PlatformGrok {
+			contextFailover := newGrokContextLengthFailoverError(ctx, resp.StatusCode, resp.Header, respBody)
 			kind := "http_error"
-			if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+			if contextFailover != nil || s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
 				kind = "failover"
 			}
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -255,6 +256,9 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 				Kind:               kind,
 				Message:            upstreamMsg,
 			})
+			if contextFailover != nil {
+				return nil, contextFailover
+			}
 			s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.StatusCode, resp.Header, respBody)
 			if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
 				retryable, retryDelay, retryDeadline, retryMax := grokSameAccountRetryMetadata(account, resp.StatusCode, respBody)

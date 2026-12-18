@@ -1288,6 +1288,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
+					if failoverErr.Reason == service.GrokContextLengthExceededReason {
+						if !isPoolRequest {
+							h.handleFailoverExhausted(c, failoverErr, account.Platform, streamStarted)
+							return
+						}
+						poolDenials.deny(account.Platform)
+						if _, ok := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials); !ok {
+							h.handleFailoverExhausted(c, failoverErr, account.Platform, streamStarted)
+							return
+						}
+					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
 					switch action {
 					case FailoverContinue:
@@ -2182,6 +2193,24 @@ func (h *GatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotT
 }
 
 func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, platform string, streamStarted bool) {
+	if failoverErr != nil && failoverErr.Reason == service.GrokContextLengthExceededReason {
+		status := failoverErr.ClientStatusCode
+		if status <= 0 {
+			status = http.StatusBadRequest
+		}
+		message := strings.TrimSpace(failoverErr.ClientMessage)
+		if message == "" {
+			message = "The prompt is too long for this model's context window"
+		}
+		if !streamStarted && !c.Writer.Written() && failoverErr.ResponseHeaders != nil {
+			if window := strings.TrimSpace(failoverErr.ResponseHeaders.Get(service.GrokContextWindowHeader)); window != "" {
+				c.Header(service.GrokContextWindowHeader, window)
+			}
+		}
+		service.SetOpsUpstreamError(c, status, message, "")
+		h.handleStreamingAwareError(c, status, "invalid_request_error", message, streamStarted)
+		return
+	}
 	statusCode := failoverErr.StatusCode
 	responseBody := failoverErr.ResponseBody
 	if service.IsOpenAISilentRefusalErrorBody(responseBody) {

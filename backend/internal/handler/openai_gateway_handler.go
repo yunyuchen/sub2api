@@ -1197,6 +1197,19 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 							continue
 						}
 					}
+					if failoverErr.Reason == service.GrokContextLengthExceededReason {
+						if !isPoolAttempt || previousResponseID != "" {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						poolDenials.deny(account.Platform)
+						retryCtx, ok := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
+						if !ok {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						selectionCtx = retryCtx
+					}
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
@@ -1855,6 +1868,19 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 							continue
 						}
 					}
+					if failoverErr.Reason == service.GrokContextLengthExceededReason {
+						if !isPoolAttemptMsg {
+							h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						poolDenials.deny(account.Platform)
+						retryCtx, ok := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
+						if !ok {
+							h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						selectionCtx = retryCtx
+					}
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
@@ -1969,6 +1995,24 @@ func (h *OpenAIGatewayHandler) anthropicStreamingAwareError(c *gin.Context, stat
 
 // handleAnthropicFailoverExhausted maps upstream failover errors to Anthropic format.
 func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+	if failoverErr != nil && failoverErr.Reason == service.GrokContextLengthExceededReason {
+		status := failoverErr.ClientStatusCode
+		if status <= 0 {
+			status = http.StatusBadRequest
+		}
+		message := strings.TrimSpace(failoverErr.ClientMessage)
+		if message == "" {
+			message = "The prompt is too long for this model's context window"
+		}
+		if !streamStarted && !c.Writer.Written() && failoverErr.ResponseHeaders != nil {
+			if window := strings.TrimSpace(failoverErr.ResponseHeaders.Get(service.GrokContextWindowHeader)); window != "" {
+				c.Header(service.GrokContextWindowHeader, window)
+			}
+		}
+		service.SetOpsUpstreamError(c, status, message, "")
+		h.anthropicStreamingAwareError(c, status, "invalid_request_error", message, streamStarted)
+		return
+	}
 	if failoverErr != nil {
 		applyRateLimitRetryAfter(c, failoverErr, h.cfg)
 	}
@@ -3340,6 +3384,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
+	wsPoolDenials := newCompositePoolPlatformDenials()
+	var wsSelectionCtx context.Context
 	wsAttemptMessage := append([]byte(nil), firstMessage...)
 	waitForWSSameAccountRetry := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
 		if account == nil || !wsSameAccountRetryAllowed(account, failoverErr, sameAccountRetryCount[account.ID]) {
@@ -3374,6 +3420,19 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		if ctx.Err() != nil {
 			return false
+		}
+		if failoverErr.Reason == service.GrokContextLengthExceededReason {
+			if !compositePoolAttemptPolicyApplies(c, apiKey) || previousResponseID != "" {
+				closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+				return false
+			}
+			wsPoolDenials.deny(account.Platform)
+			retryCtx, ok := compositePoolSelectionRetryContext(ctx, wsPoolDenials)
+			if !ok {
+				closeOpenAIWSFailoverExhausted(c, wsConn, failoverErr)
+				return false
+			}
+			wsSelectionCtx = retryCtx
 		}
 		h.gatewayService.RecordOpenAIAccountSwitch()
 		failedAccountIDs[account.ID] = struct{}{}
@@ -3415,8 +3474,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 建连时刻只用于选号/准入，不作为任何 turn 的计费定价时刻。
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
 	ctx = wsPricingCtx
-	wsPoolDenials := newCompositePoolPlatformDenials()
-	wsSelectionCtx := ctx
+	wsSelectionCtx = ctx
 
 	for {
 		if ctx.Err() != nil {
@@ -4251,6 +4309,24 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, "invalid_request_error", failoverErr.ClientMessage, streamStarted)
 		return
 	}
+	if failoverErr.Reason == service.GrokContextLengthExceededReason {
+		status := failoverErr.ClientStatusCode
+		if status <= 0 {
+			status = http.StatusBadRequest
+		}
+		message := strings.TrimSpace(failoverErr.ClientMessage)
+		if message == "" {
+			message = "The prompt is too long for this model's context window"
+		}
+		if !streamStarted && !c.Writer.Written() && failoverErr.ResponseHeaders != nil {
+			if window := strings.TrimSpace(failoverErr.ResponseHeaders.Get(service.GrokContextWindowHeader)); window != "" {
+				c.Header(service.GrokContextWindowHeader, window)
+			}
+		}
+		service.SetOpsUpstreamError(c, status, message, "")
+		h.handleStreamingAwareErrorWithCode(c, status, "invalid_request_error", "context_length_exceeded", message, streamStarted, false)
+		return
+	}
 	applyRateLimitRetryAfter(c, failoverErr, h.cfg)
 	if failoverErr.IsOpenAIRequestBodyTooLarge() {
 		// An operator-configured passthrough rule wins over the built-in body
@@ -4777,7 +4853,19 @@ func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failover
 		if reason := strings.TrimSpace(string(failoverErr.Reason)); reason != "" {
 			errorCode = reason
 		}
-		if failoverErr.Stage == service.GatewayFailureStageAccountAuth {
+		if failoverErr.Reason == service.GrokContextLengthExceededReason {
+			intendedStatus = failoverErr.ClientStatusCode
+			if intendedStatus <= 0 {
+				intendedStatus = http.StatusBadRequest
+			}
+			errorType = "invalid_request_error"
+			errorCode = "context_length_exceeded"
+			message = strings.TrimSpace(failoverErr.ClientMessage)
+			if message == "" {
+				message = "The prompt is too long for this model's context window"
+			}
+			closeStatus = coderws.StatusPolicyViolation
+		} else if failoverErr.Stage == service.GatewayFailureStageAccountAuth {
 			intendedStatus = http.StatusServiceUnavailable
 			errorType = "api_error"
 			message = service.GrokCredentialUnavailableClientMessage

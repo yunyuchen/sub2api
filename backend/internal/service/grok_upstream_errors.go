@@ -348,10 +348,74 @@ const grokContextLengthExceededMarker = "[input_too_large]"
 
 const grokContextLengthExceededMessage = "The prompt is too long for this model's context window"
 
-// grokContextWindowHeader carries the model's context window in tokens. Grok
+// GrokContextWindowHeader carries the model's context window in tokens. Grok
 // Build compacts and resends an oversized turn only when this header comes
 // with the context_length_exceeded error.
-const grokContextWindowHeader = "X-Grok-Context-Window"
+const GrokContextWindowHeader = "X-Grok-Context-Window"
+const grokContextWindowHeader = GrokContextWindowHeader
+
+// GrokContextLengthExceededReason identifies a Grok 400 [input_too_large]
+// refusal that may fail over to a larger-window platform in a multi-platform
+// composite account pool (for example, Grok 500k -> DeepSeek 1M).
+const GrokContextLengthExceededReason = GatewayFailureReason("grok_context_length_exceeded")
+
+// hasAlternativeCompositePlatform reports whether ctx carries a multi-platform
+// composite account pool with at least one non-excluded platform besides currentPlatform.
+func hasAlternativeCompositePlatform(ctx context.Context, currentPlatform string) bool {
+	candidates := CompositeCandidatePlatformsFromContext(ctx)
+	if len(candidates) <= 1 {
+		return false
+	}
+	for _, candidate := range candidates {
+		if candidate == currentPlatform || compositePoolPlatformDenied(ctx, candidate) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// newGrokContextLengthFailoverError converts a Grok 400 [input_too_large]
+// refusal into a platform-scoped compatibility failover error when the request
+// runs inside a multi-platform composite pool that has another candidate
+// platform. Single-platform Grok requests return nil and keep their direct
+// 400 context_length_exceeded response.
+func newGrokContextLengthFailoverError(
+	ctx context.Context,
+	statusCode int,
+	respHeaders http.Header,
+	respBody []byte,
+) *UpstreamFailoverError {
+	if !hasAlternativeCompositePlatform(ctx, PlatformGrok) {
+		return nil
+	}
+	exceeded, ok := detectGrokContextLengthExceeded(statusCode, respBody)
+	if !ok {
+		return nil
+	}
+	var headers http.Header
+	if respHeaders != nil {
+		headers = respHeaders.Clone()
+	}
+	if window := grokContextWindowForClient(respHeaders, exceeded.Window); window > 0 {
+		if headers == nil {
+			headers = make(http.Header, 1)
+		}
+		headers.Set(GrokContextWindowHeader, strconv.FormatInt(window, 10))
+	}
+	return &UpstreamFailoverError{
+		StatusCode:             statusCode,
+		ResponseBody:           respBody,
+		ResponseHeaders:        headers,
+		RetryableOnSameAccount: false,
+		Stage:                  GatewayFailureStageRequestCompatibility,
+		Scope:                  GatewayFailureScopeProvider,
+		Reason:                 GrokContextLengthExceededReason,
+		NextAccountAction:      NextAccountRetry,
+		ClientStatusCode:       http.StatusBadRequest,
+		ClientMessage:          exceeded.Message,
+	}
+}
 
 var reGrokContextWindowTokens = regexp.MustCompile(`\((\d+)\s+tokens\s*>\s*(\d+)\s+tokens\)`)
 

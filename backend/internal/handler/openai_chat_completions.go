@@ -459,6 +459,19 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 							continue
 						}
 					}
+					if failoverErr.Reason == service.GrokContextLengthExceededReason {
+						if !isPoolAttempt {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						poolDenials.deny(account.Platform)
+						retryCtx, ok := compositePoolSelectionRetryContext(c.Request.Context(), poolDenials)
+						if !ok {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						selectionCtx = retryCtx
+					}
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
