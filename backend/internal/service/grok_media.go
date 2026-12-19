@@ -1290,6 +1290,7 @@ func (s *OpenAIGatewayService) handleGrokMediaErrorResponse(
 	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
 	if isGrokContentPolicyRejection(resp.StatusCode, body) {
 		clientMsg := grokContentPolicyClientMessage(body)
+		recordGrokContentPolicyRefusal(c, account, resp.StatusCode, body, requestIDHeader)
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 			ProxyID:            opsUpstreamProxyID(account),
 			ProxyName:          opsUpstreamProxyName(account),

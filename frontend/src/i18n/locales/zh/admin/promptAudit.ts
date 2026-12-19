@@ -20,6 +20,7 @@ export default {
       politically_sensitive_topics: '政治敏感话题',
       copyright_violation: '版权侵犯',
       jailbreak: '越狱',
+      upstream_content_policy: '上游内容策略拒答',
     },
     scannerDescriptions: {
       violent: '暴力或暴力威胁',
@@ -31,6 +32,7 @@ export default {
       politically_sensitive_topics: '政治敏感话题',
       copyright_violation: '版权侵权',
       jailbreak: '提示注入或越狱尝试',
+      upstream_content_policy: '上游模型因内容安全策略拒绝了该请求',
     },
     runtime: {
       title: '运行概览',

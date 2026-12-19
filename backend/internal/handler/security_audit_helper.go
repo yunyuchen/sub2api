@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/sha256"
 	"net/http"
 	"strings"
@@ -120,6 +121,7 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 				}
 			}
 			logSecurityAuditStart(reqLog, request, len(body), false)
+			registerUpstreamContentPolicyRecorder(c, coordinator, request)
 			decision := coordinator.Check(c.Request.Context(), request)
 			if decision.Kind == securityaudit.DecisionAllow {
 				c.Set(securityAuditWSDedupeContextKey, securityAuditWSDedupeEntry{
@@ -131,12 +133,49 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 		}
 	}
 	logSecurityAuditStart(reqLog, request, len(body), false)
+	registerUpstreamContentPolicyRecorder(c, coordinator, request)
 	decision := coordinator.Check(c.Request.Context(), request)
 	if decision.AllowNextStage && cacheCompletion {
 		c.Set(securityAuditCompletedContextKey, true)
 	}
 	logSecurityAuditDone(reqLog, request, decision, false)
 	return &decision
+}
+
+func registerUpstreamContentPolicyRecorder(c *gin.Context, coordinator *securityaudit.Coordinator, request securityaudit.Request) {
+	if c == nil || coordinator == nil {
+		return
+	}
+	service.SetUpstreamContentPolicyRecorder(c, func(refusal service.UpstreamContentPolicyRefusal) {
+		req := request
+		if strings.TrimSpace(req.RequestID) == "" {
+			if c.Writer != nil {
+				req.RequestID = strings.TrimSpace(c.Writer.Header().Get("X-Request-Id"))
+			}
+			if req.RequestID == "" {
+				req.RequestID = strings.TrimSpace(c.GetString("request_id"))
+			}
+		}
+		if refusal.AccountID > 0 {
+			req.AccountID = refusal.AccountID
+		}
+		if platform := strings.TrimSpace(refusal.Platform); platform != "" {
+			req.Provider = platform
+		}
+		ctx := context.Background()
+		if c.Request != nil {
+			ctx = c.Request.Context()
+		}
+		_ = coordinator.RecordUpstreamRefusal(ctx, req, securityaudit.UpstreamRefusal{
+			Platform:          refusal.Platform,
+			AccountID:         refusal.AccountID,
+			AccountName:       refusal.AccountName,
+			StatusCode:        refusal.StatusCode,
+			ErrorCode:         refusal.ErrorCode,
+			Message:           refusal.Message,
+			UpstreamRequestID: refusal.UpstreamRequestID,
+		})
+	})
 }
 
 func logSecurityAuditStart(reqLog *zap.Logger, request securityaudit.Request, bodyBytes int, cached bool) {

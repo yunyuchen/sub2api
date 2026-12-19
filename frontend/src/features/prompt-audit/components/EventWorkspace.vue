@@ -198,9 +198,10 @@ function translateRiskLevel(riskLevel: string): string {
   return RISK_LEVELS.has(riskLevel) ? t(`admin.promptAudit.riskLevels.${riskLevel}`) : riskLevel
 }
 function translateCategory(category: string): string {
-  return SCANNER_CATALOG.some((scanner) => scanner.id === category)
-    ? t(`admin.promptAudit.scanners.${category}`)
-    : category
+  if (category === 'upstream_content_policy' || SCANNER_CATALOG.some((scanner) => scanner.id === category)) {
+    return t(`admin.promptAudit.scanners.${category}`)
+  }
+  return category
 }
 function formatDecisionRisk(decision: string, riskLevel: string): string {
   return `${translateDecision(decision)} · ${translateRiskLevel(riskLevel)}`

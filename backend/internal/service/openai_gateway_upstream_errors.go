@@ -587,6 +587,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	}
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
 		clientMsg := grokContentPolicyClientMessage(body)
+		recordGrokContentPolicyRefusal(c, account, resp.StatusCode, body, firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")))
 		setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
 		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 		MarkResponseCommitted(c)
@@ -856,6 +857,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	}
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
 		clientMsg := grokContentPolicyClientMessage(body)
+		recordGrokContentPolicyRefusal(c, account, resp.StatusCode, body, firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")))
 		setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
 		MarkResponseCommitted(c)
 		writeError(c, http.StatusForbidden, "invalid_request_error", clientMsg)

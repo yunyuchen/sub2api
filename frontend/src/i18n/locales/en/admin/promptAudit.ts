@@ -20,6 +20,7 @@ export default {
       politically_sensitive_topics: 'Politically Sensitive Topics',
       copyright_violation: 'Copyright Violation',
       jailbreak: 'Jailbreak',
+      upstream_content_policy: 'Upstream Content Policy',
     },
     scannerDescriptions: {
       violent: 'Violence or threats of violence',
@@ -31,6 +32,7 @@ export default {
       politically_sensitive_topics: 'Politically sensitive topics',
       copyright_violation: 'Copyright infringement',
       jailbreak: 'Prompt injection or jailbreak attempt',
+      upstream_content_policy: 'The upstream provider rejected this request under its content safety policy.',
     },
     runtime: {
       title: 'Runtime overview',

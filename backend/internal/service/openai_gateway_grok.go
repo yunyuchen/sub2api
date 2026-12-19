@@ -1458,6 +1458,9 @@ func (s *OpenAIGatewayService) describeGrokComposerImage(
 			Detail:             upstreamDetail,
 		})
 		s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, grokComposerImageBridgeVisionModel), account, resp.StatusCode, resp.Header, respBody)
+		if isGrokContentPolicyRejection(resp.StatusCode, respBody) {
+			recordGrokContentPolicyRefusal(c, account, resp.StatusCode, respBody, firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")))
+		}
 		if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
 			retryable, retryDelay, retryDeadline, retryMax := grokSameAccountRetryMetadata(account, resp.StatusCode, respBody)
 			return "", OpenAIUsage{}, &UpstreamFailoverError{

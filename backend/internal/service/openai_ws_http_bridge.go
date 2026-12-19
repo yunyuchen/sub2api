@@ -911,6 +911,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				// 403 before applying status-based failover or account state.
 				if isGrokContentPolicyRejection(http.StatusForbidden, upstreamMessage) {
 					shouldFailover = false
+					recordGrokContentPolicyRefusal(c, account, http.StatusForbidden, upstreamMessage, firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")))
 				} else {
 					shouldFailover = s.shouldFailoverGrokUpstreamError(statusCode, upstreamMessage)
 					s.handleGrokAccountUpstreamError(ctx, account, statusCode, resp.Header, upstreamMessage)

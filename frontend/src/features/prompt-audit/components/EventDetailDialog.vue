@@ -103,9 +103,10 @@ function formatDecisionAction(decision: string, action: string): string {
   return `${decisionLabel} · ${actionLabel}`
 }
 function translateCategory(category: string): string {
-  return SCANNER_CATALOG.some((scanner) => scanner.id === category)
-    ? t(`admin.promptAudit.scanners.${category}`)
-    : category
+  if (category === 'upstream_content_policy' || SCANNER_CATALOG.some((scanner) => scanner.id === category)) {
+    return t(`admin.promptAudit.scanners.${category}`)
+  }
+  return category
 }
 function formatCategories(categories: string[]): string {
   if (!categories.length) return '—'

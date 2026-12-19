@@ -13,6 +13,15 @@ func BuildIssueSummaries(result NormalizedResult) []IssueSummary {
 	summaries := make([]IssueSummary, 0, len(resultCategories)+len(result.UnknownCategories))
 	for _, category := range resultCategories {
 		definition, ok := ScannerCatalog[category]
+		if !ok && category == UpstreamContentPolicyCategory {
+			definition = ScannerDefinition{
+				ID:          UpstreamContentPolicyCategory,
+				Label:       "Upstream Content Policy",
+				LabelZH:     "上游内容策略拒答",
+				Description: "上游模型因内容安全策略拒绝了该请求",
+			}
+			ok = true
+		}
 		if !ok {
 			continue
 		}
