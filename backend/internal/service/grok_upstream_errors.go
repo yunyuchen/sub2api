@@ -3,12 +3,14 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/tidwall/gjson"
 )
 
@@ -21,7 +23,7 @@ func isGrokContentPolicyRejection(statusCode int, responseBody []byte) bool {
 	if statusCode != http.StatusForbidden || len(responseBody) == 0 {
 		return false
 	}
-	if grokAccountAccessMessage(string(responseBody)) {
+	if grokAccountAccessMessage(string(responseBody)) || isGrokSpendingLimitError(responseBody) {
 		return false
 	}
 
@@ -152,9 +154,11 @@ func grokContentPolicyMessage(value string) bool {
 	if lower == "" {
 		return false
 	}
+	lower = strings.NewReplacer("\u2019", "'", "\u2018", "'").Replace(lower)
 
-	// xAI's media safety responses use these exact phrases. They are specific
-	// enough not to classify a generic account-policy or entitlement message.
+	// xAI's media and text safety responses use these exact phrases (often under
+	// HTTP 403 with code="permission-denied"). They are specific enough not to
+	// classify a generic account-policy or entitlement message.
 	for _, phrase := range []string{
 		"the moderation feature is not available",
 		"image is sensitive",
@@ -177,6 +181,34 @@ func grokContentPolicyMessage(value string) bool {
 		"input violates content policy",
 		"input violates policy",
 		"violates usage guidelines",
+		"violates safety policy",
+		"blocked by safety",
+		"rejected by safety",
+		"safety guidelines",
+		"i'm sorry, i can't help with that",
+		"i'm sorry, i cannot help with that",
+		"i can't help with that request",
+		"i cannot help with that request",
+		"i'm sorry, i can't assist with that",
+		"i'm sorry, i cannot assist with that",
+		"i can't assist with that request",
+		"i cannot assist with that request",
+		"sorry, i can't help with that",
+		"sorry, i cannot help with that",
+		"sorry, i can't assist with that",
+		"sorry, i cannot assist with that",
+		"i'm sorry, but i can't help",
+		"i'm sorry, but i cannot help",
+		"i'm sorry, but i can't assist",
+		"i'm sorry, but i cannot assist",
+		"i'm sorry, i can't fulfill",
+		"i'm sorry, i cannot fulfill",
+		"cannot fulfill this request",
+		"can't fulfill this request",
+		"unable to fulfill this request",
+		"unable to assist with this request",
+		"cannot assist with this request",
+		"can't assist with this request",
 	} {
 		if strings.Contains(lower, phrase) {
 			return true
@@ -184,6 +216,51 @@ func grokContentPolicyMessage(value string) bool {
 	}
 
 	return false
+}
+
+// isGrokWAFChallengeForbidden identifies transient proxy/Cloudflare HTML WAF 403
+// responses so they apply a short cooldown instead of a 30-minute entitlement ban.
+func isGrokWAFChallengeForbidden(statusCode int, responseBody []byte) bool {
+	if statusCode != http.StatusForbidden || len(responseBody) == 0 || json.Valid(responseBody) {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(string(responseBody)))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"<!doctype html",
+		"<html",
+		"cloudflare",
+		"cf-ray",
+		"just a moment",
+		"attention required",
+		"enable javascript and cookies",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// grokOpsUpstreamErrorMessageAndDetail extracts xAI's flat {"code","error"}
+// message for ops_error_logs and optionally truncates the raw response body
+// when gateway.log_upstream_error_body is enabled.
+func grokOpsUpstreamErrorMessageAndDetail(cfg *config.Config, statusCode int, respBody []byte, fallbackPrefix string) (string, string) {
+	upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(grokUpstreamErrorMessage(respBody)))
+	if upstreamMsg == "" {
+		upstreamMsg = fmt.Sprintf("%s %d", fallbackPrefix, statusCode)
+	}
+	upstreamDetail := ""
+	if cfg != nil && cfg.Gateway.LogUpstreamErrorBody && len(respBody) > 0 {
+		maxBytes := cfg.Gateway.LogUpstreamErrorBodyMaxBytes
+		if maxBytes <= 0 {
+			maxBytes = 2048
+		}
+		upstreamDetail = truncateString(string(respBody), maxBytes)
+	}
+	return upstreamMsg, upstreamDetail
 }
 
 func grokContentPolicyClientMessage(responseBody []byte) string {

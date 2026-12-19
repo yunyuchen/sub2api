@@ -161,10 +161,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
-		upstreamMsg := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody))
-		if upstreamMsg == "" {
-			upstreamMsg = fmt.Sprintf("xAI upstream returned status %d", resp.StatusCode)
-		}
+		upstreamMsg, upstreamDetail := grokOpsUpstreamErrorMessageAndDetail(s.cfg, resp.StatusCode, respBody, "xAI upstream returned status")
 		contextFailover := newGrokContextLengthFailoverError(ctx, resp.StatusCode, resp.Header, respBody)
 		kind := "http_error"
 		if contextFailover != nil || s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
@@ -180,6 +177,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			UpstreamRequestID:  firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
 			Kind:               kind,
 			Message:            upstreamMsg,
+			Detail:             upstreamDetail,
 		})
 		if contextFailover != nil {
 			return nil, contextFailover
@@ -1442,10 +1440,7 @@ func (s *OpenAIGatewayService) describeGrokComposerImage(
 
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
-		upstreamMsg := sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(respBody))
-		if upstreamMsg == "" {
-			upstreamMsg = fmt.Sprintf("xAI image bridge upstream returned status %d", resp.StatusCode)
-		}
+		upstreamMsg, upstreamDetail := grokOpsUpstreamErrorMessageAndDetail(s.cfg, resp.StatusCode, respBody, "xAI image bridge upstream returned status")
 		kind := "http_error"
 		if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
 			kind = "failover"
@@ -1460,6 +1455,7 @@ func (s *OpenAIGatewayService) describeGrokComposerImage(
 			UpstreamRequestID:  firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
 			Kind:               kind,
 			Message:            upstreamMsg,
+			Detail:             upstreamDetail,
 		})
 		s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, grokComposerImageBridgeVisionModel), account, resp.StatusCode, resp.Header, respBody)
 		if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
@@ -2096,6 +2092,10 @@ func (s *OpenAIGatewayService) handleGrokAccountUpstreamError(ctx context.Contex
 		// Spending-limit already handled by body classifier when phrasing matches.
 		if isGrokSpendingLimitError(responseBody) {
 			s.rateLimitGrok(ctx, account, grokSpendingLimitResetAt(account, time.Now()))
+			return
+		}
+		if isGrokWAFChallengeForbidden(statusCode, responseBody) {
+			s.tempUnscheduleGrok(ctx, account, 2*time.Minute, "grok upstream waf forbidden")
 			return
 		}
 		s.tempUnscheduleGrok(ctx, account, 30*time.Minute, "grok access or entitlement denied")

@@ -655,6 +655,9 @@ type AccountSelectionResult struct {
 	WaitPlan    *AccountWaitPlan // nil means no wait allowed
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit bool
+	// skipStickyBind 标记本次选号属于临时降级/溢出到低优先级账号（例如高优先级账号
+	// 瞬时并发满载、故障转移排除或临时不可调度），不应把会话永久粘死在兜底账号上。
+	skipStickyBind bool
 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
 	// 局部 ctx 上，handler 必须经 ContextWithSelectionProfitGate 重放后才能在
 	// 调度栈之外做抢槽后终检与准入后粘性绑定。
@@ -667,6 +670,11 @@ type AccountSelectionResult struct {
 // ProfitGateActive 报告本次选号是否处于利润门之下。
 func (r *AccountSelectionResult) ProfitGateActive() bool {
 	return r != nil && r.profitGate != nil
+}
+
+// SkipStickyBind 报告本次选号是否应跳过持久粘性会话绑定（例如临时降级到低优先级兜底账号）。
+func (r *AccountSelectionResult) SkipStickyBind() bool {
+	return r != nil && r.skipStickyBind
 }
 
 // ClaudeUsage 表示Claude API返回的usage信息

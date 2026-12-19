@@ -527,6 +527,7 @@ type OpenAIGatewayService struct {
 	responseHeaderFilter                *responseheaders.CompiledHeaderFilter
 	codexSnapshotThrottle               *accountWriteThrottle
 	modelAvailabilityDiagCache          modelAvailabilityDiagnosisCache
+	groupActiveAccountsCache            openAIGroupActiveAccountsCache
 	openAIModelsCache                   openAIModelsCache
 	openaiCompatSessionResponses        sessionMemoryCache
 	openaiCompatAnthropicDigestSessions sessionMemoryCache

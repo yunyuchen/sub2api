@@ -240,6 +240,10 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
 		if account.Platform == PlatformGrok {
+			grokMsg, upstreamDetail := grokOpsUpstreamErrorMessageAndDetail(s.cfg, resp.StatusCode, respBody, "xAI upstream returned status")
+			if upstreamMsg == "" {
+				upstreamMsg = grokMsg
+			}
 			contextFailover := newGrokContextLengthFailoverError(ctx, resp.StatusCode, resp.Header, respBody)
 			kind := "http_error"
 			if contextFailover != nil || s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
@@ -255,6 +259,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 				UpstreamRequestID:  firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
 				Kind:               kind,
 				Message:            upstreamMsg,
+				Detail:             upstreamDetail,
 			})
 			if contextFailover != nil {
 				return nil, contextFailover

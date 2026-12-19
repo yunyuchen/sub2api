@@ -1300,6 +1300,13 @@ func (r *accountRepository) ListByGroup(ctx context.Context, groupID int64) ([]s
 	return accounts, nil
 }
 
+// ListActiveAccountsByGroupForFallback satisfies service.openAIGroupActiveAccountLister
+// so the OpenAI gateway scheduler can detect temporarily paused higher-priority
+// accounts in a group without requiring partial test stubs to implement ListByGroup.
+func (r *accountRepository) ListActiveAccountsByGroupForFallback(ctx context.Context, groupID int64) ([]service.Account, error) {
+	return r.ListByGroup(ctx, groupID)
+}
+
 func (r *accountRepository) ListActive(ctx context.Context) ([]service.Account, error) {
 	accounts, err := r.client.Account.Query().
 		Where(dbaccount.StatusEQ(service.StatusActive)).

@@ -125,6 +125,9 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		shouldFailover = tempUnscheduled
 	}
 	if account != nil && account.Platform == PlatformGrok {
+		if upstreamMsg == "" {
+			upstreamMsg = sanitizeUpstreamErrorMessage(strings.TrimSpace(grokUpstreamErrorMessage(respBody)))
+		}
 		if contextFailover := newGrokContextLengthFailoverError(ctx, resp.StatusCode, resp.Header, respBody); contextFailover != nil {
 			upstreamDetail := ""
 			if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {

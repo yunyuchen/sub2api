@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -998,36 +999,36 @@ func resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel string) strin
 }
 
 func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, error) {
-	account, stickyHit, err := s.selectAccountForModelWithExclusionsStickyHit(ctx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability, preferLowUpstreamRate)
-	if err == nil && !stickyHit {
+	account, stickyHit, skipStickyBind, err := s.selectAccountForModelWithExclusionsStickyHit(ctx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability, preferLowUpstreamRate)
+	if err == nil && !stickyHit && !skipStickyBind {
 		s.bindLegacyStickyCandidate(ctx, groupID, sessionHash, account, OpenAIUpstreamTransportAny)
 	}
 	return account, err
 }
 
-// selectAccountForModelWithExclusionsStickyHit 返回候选账号和粘性命中状态。
+// selectAccountForModelWithExclusionsStickyHit 返回候选账号、粘性命中状态以及是否应跳过持久粘性绑定。
 // 由调用方根据最终的账号快照建立新绑定。
-func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, bool, error) {
+func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, stickyAccountID int64, requiredCapability OpenAIEndpointCapability, preferLowUpstreamRate bool) (*Account, bool, bool, error) {
 	ctx = s.withOpenAIVideoSchedulingChannelContext(ctx, groupID)
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
 		slog.Warn("channel pricing restriction blocked request",
 			"group_id", derefGroupID(groupID),
 			"model", requestedModel)
-		return nil, false, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
+		return nil, false, false, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
 	}
 
 	// 1. 尝试粘性会话命中
 	// Try sticky session hit
 	if account := s.tryStickySessionHit(ctx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability); account != nil {
-		return account, true, nil
+		return account, true, false, nil
 	}
 
 	// 2. 获取可调度的 OpenAI 账号
 	// Get schedulable OpenAI accounts
 	accounts, err := s.listSchedulableAccounts(ctx, groupID, platform)
 	if err != nil {
-		return nil, false, fmt.Errorf("query accounts failed: %w", err)
+		return nil, false, false, fmt.Errorf("query accounts failed: %w", err)
 	}
 
 	// 3. 按优先级 + LRU 选择最佳账号
@@ -1035,15 +1036,16 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusionsStickyHit(ctx 
 	selected, compactBlocked, filterStats := s.selectBestAccount(ctx, groupID, platform, accounts, requestedModel, excludedIDs, requireCompact, requiredCapability, preferLowUpstreamRate)
 
 	if selected == nil {
-		return nil, false, noAvailableOpenAISelectionError(requestedModel, compactBlocked, filterStats.summary(""))
+		return nil, false, false, noAvailableOpenAISelectionError(requestedModel, compactBlocked, filterStats.summary(""))
 	}
 
 	hydrated, err := s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, selected)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 
-	return hydrated, false, nil
+	skipStickyBind := sessionHash != "" && s.isDegradedLowerPriorityFallback(ctx, groupID, platform, accounts, hydrated, requestedModel, requireCompact, requiredCapability, preferLowUpstreamRate)
+	return hydrated, false, skipStickyBind, nil
 }
 
 // The legacy scheduler may retry several candidates before finding a compatible
@@ -1273,14 +1275,17 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	}
 	ctx = withOpenAIImageSizeStickyAccount(ctx, stickyAccountID)
 	if s.concurrencyService == nil || !cfg.LoadBatchEnabled {
-		account, stickyHit, err := s.selectAccountForModelWithExclusionsStickyHit(ctx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability, preferLowUpstreamRate)
+		account, stickyHit, skipStickyBind, err := s.selectAccountForModelWithExclusionsStickyHit(ctx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability, preferLowUpstreamRate)
 		if err != nil {
 			return nil, err
 		}
 		// 获取并发槽位期间账号快照可能更新，拿到槽位和进入等待队列都以最终快照为准。
 		finish := func(selection *AccountSelectionResult, err error) (*AccountSelectionResult, error) {
-			if err == nil && !stickyHit && selection != nil {
-				s.bindLegacyStickyCandidate(ctx, groupID, sessionHash, selection.Account, requiredTransport)
+			if err == nil && selection != nil {
+				selection.skipStickyBind = skipStickyBind
+				if !stickyHit && !skipStickyBind {
+					s.bindLegacyStickyCandidate(ctx, groupID, sessionHash, selection.Account, requiredTransport)
+				}
 			}
 			return markStickySessionHit(selection, stickyHit), err
 		}
@@ -1529,7 +1534,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 				if selectErr != nil {
 					return nil, true, selectErr
 				}
-				if !stickySpillover {
+				skipSticky := stickySpillover || (sessionHash != "" && s.isDegradedLowerPriorityFallback(ctx, groupID, platform, accounts, selection.Account, requestedModel, requireCompact, requiredCapability, preferLowUpstreamRate))
+				selection.skipStickyBind = skipSticky
+				if !skipSticky {
 					s.bindLegacyStickyCandidate(ctx, groupID, sessionHash, selection.Account, requiredTransport)
 				}
 				return selection, true, nil
@@ -1568,7 +1575,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 				if selectErr != nil {
 					return nil, selectErr
 				}
-				if !stickySpillover {
+				skipSticky := stickySpillover || (sessionHash != "" && s.isDegradedLowerPriorityFallback(ctx, groupID, platform, accounts, selection.Account, requestedModel, requireCompact, requiredCapability, preferLowUpstreamRate))
+				selection.skipStickyBind = skipSticky
+				if !skipSticky {
 					s.bindLegacyStickyCandidate(ctx, groupID, sessionHash, selection.Account, requiredTransport)
 				}
 				return selection, nil
@@ -1612,12 +1621,16 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
 			continue
 		}
-		return s.newSelectionResult(ctx, groupID, fresh, false, nil, &AccountWaitPlan{
+		selection, selectErr := s.newSelectionResult(ctx, groupID, fresh, false, nil, &AccountWaitPlan{
 			AccountID:      fresh.ID,
 			MaxConcurrency: fresh.Concurrency,
 			Timeout:        cfg.FallbackWaitTimeout,
 			MaxWaiting:     cfg.FallbackMaxWaiting,
 		})
+		if selectErr == nil && selection != nil {
+			selection.skipStickyBind = stickySpillover || (sessionHash != "" && s.isDegradedLowerPriorityFallback(ctx, groupID, platform, accounts, selection.Account, requestedModel, requireCompact, requiredCapability, preferLowUpstreamRate))
+		}
+		return selection, selectErr
 	}
 
 	if requireCompact && baseCandidateCount > 0 {
@@ -1917,6 +1930,228 @@ func markStickySessionHit(selection *AccountSelectionResult, hit bool) *AccountS
 		selection.stickySessionHit = true
 	}
 	return selection
+}
+
+const openAIGroupActiveAccountsCacheTTL = 15 * time.Second
+
+type openAIGroupActiveAccountsCacheEntry struct {
+	accounts  []Account
+	fetchedAt time.Time
+}
+
+// openAIGroupActiveAccountsCache 缓存分组内活跃账号快照，用于在不增加热路径 DB 负担的
+// 前提下判定是否存在暂时不可调度/限流/过载的更高优先级账号，从而避免临时降级回落把
+// 会话粘死在低优先级兜底账号上。零值可用。
+type openAIGroupActiveAccountsCache struct {
+	mu      sync.RWMutex
+	entries map[int64]openAIGroupActiveAccountsCacheEntry
+}
+
+func (c *openAIGroupActiveAccountsCache) get(groupID int64, now time.Time) ([]Account, bool) {
+	c.mu.RLock()
+	entry, ok := c.entries[groupID]
+	c.mu.RUnlock()
+	if !ok || now.Sub(entry.fetchedAt) >= openAIGroupActiveAccountsCacheTTL {
+		return nil, false
+	}
+	return entry.accounts, true
+}
+
+func (c *openAIGroupActiveAccountsCache) set(groupID int64, accounts []Account, now time.Time) {
+	copied := append([]Account(nil), accounts...)
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[int64]openAIGroupActiveAccountsCacheEntry)
+	}
+	c.entries[groupID] = openAIGroupActiveAccountsCacheEntry{
+		accounts:  copied,
+		fetchedAt: now,
+	}
+	c.mu.Unlock()
+}
+
+// openAIGroupActiveAccountLister is an optional AccountRepository capability
+// implemented by production accountRepository to inspect active accounts in a
+// group (including temporarily unschedulable/rate-limited/overloaded ones)
+// without breaking partial AccountRepository test stubs.
+type openAIGroupActiveAccountLister interface {
+	ListActiveAccountsByGroupForFallback(ctx context.Context, groupID int64) ([]Account, error)
+}
+
+func (s *OpenAIGatewayService) listActiveGroupAccountsCached(ctx context.Context, groupID int64, forceRefresh bool) ([]Account, bool) {
+	if s == nil || s.accountRepo == nil || groupID <= 0 {
+		return nil, false
+	}
+	lister, ok := s.accountRepo.(openAIGroupActiveAccountLister)
+	if !ok {
+		return nil, false
+	}
+	now := time.Now()
+	if !forceRefresh {
+		if cached, ok := s.groupActiveAccountsCache.get(groupID, now); ok {
+			return cached, true
+		}
+	}
+	accounts, err := lister.ListActiveAccountsByGroupForFallback(ctx, groupID)
+	if err != nil {
+		return nil, false
+	}
+	s.groupActiveAccountsCache.set(groupID, accounts, now)
+	return accounts, true
+}
+
+func isOpenAIAccountTemporarilyUnavailable(acc *Account, now time.Time) bool {
+	if acc == nil {
+		return false
+	}
+	if acc.TempUnschedulableUntil != nil && now.Before(*acc.TempUnschedulableUntil) {
+		return true
+	}
+	if acc.RateLimitResetAt != nil && now.Before(*acc.RateLimitResetAt) {
+		return true
+	}
+	if acc.OverloadUntil != nil && now.Before(*acc.OverloadUntil) {
+		return true
+	}
+	return false
+}
+
+// isDegradedLowerPriorityFallback 判断本次选中的低优先级账号是否只是高优先级账号
+// 瞬时并发满载、故障转移排除或临时不可调度（temp_unschedulable / rate_limit / overload）
+// 导致的临时降级回落。若是，则不应写入 1 小时粘性会话，待高优先级账号恢复后立刻切回；
+// 若高优先级平台被显式 deny（如 Grok >500k 上下文容灾），或高优先级账号被人工停用/报错，
+// 或低优先级账号因低费率/compact 能力主动胜出，则返回 false 以保留正常粘性绑定。
+func (s *OpenAIGatewayService) isDegradedLowerPriorityFallback(
+	ctx context.Context,
+	groupID *int64,
+	platform string,
+	schedulableAccounts []Account,
+	selected *Account,
+	requestedModel string,
+	requireCompact bool,
+	requiredCapability OpenAIEndpointCapability,
+	preferLowUpstreamRate bool,
+) bool {
+	if s == nil || selected == nil {
+		return false
+	}
+	now := time.Now()
+	needsUpstreamCheck := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
+	selectedBeatsHigherPriorityIntentionally := func(higher *Account) bool {
+		if requireCompact && openAICompactSupportTier(selected) > openAICompactSupportTier(higher) {
+			return true
+		}
+		if preferLowUpstreamRate {
+			rateOrder := newOpenAILegacyUpstreamRateOrder([]*Account{selected, higher}, now, s.openAIOAuthSchedulingRateMultiplier(ctx))
+			if rateOrder.enabled && rateOrder.compare(selected, higher) < 0 {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Fast path 1: 本次 listSchedulableAccounts 已包含更高优先级合格账号（并发满载溢出或单次 failover 排除）。
+	schedulableIDs := make(map[int64]struct{}, len(schedulableAccounts))
+	for i := range schedulableAccounts {
+		acc := &schedulableAccounts[i]
+		schedulableIDs[acc.ID] = struct{}{}
+		if acc.ID == selected.ID || acc.Priority >= selected.Priority {
+			continue
+		}
+		if compositePoolPlatformDenied(ctx, acc.Platform) {
+			continue
+		}
+		if selectedBeatsHigherPriorityIntentionally(acc) {
+			continue
+		}
+		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, acc, requestedModel, requireCompact) {
+			continue
+		}
+		if openAICompatibleAccountEligibilityFailureReason(ctx, acc, platform, requestedModel, requireCompact, requiredCapability) == "" {
+			return true
+		}
+	}
+
+	// Fast path 2: 高优先级账号可能处于 temp_unschedulable / rate_limit / overload 而暂未进入
+	// listSchedulableAccounts；通过 15s 缓存的分组活跃账号列表识别这类临时退避状态。
+	if groupID == nil || *groupID <= 0 || s.accountRepo == nil {
+		return false
+	}
+	checkGroupAccounts := func(groupAccounts []Account) (matched bool, needsRefresh bool) {
+		for i := range groupAccounts {
+			acc := &groupAccounts[i]
+			if acc.ID == selected.ID || acc.Priority >= selected.Priority {
+				continue
+			}
+			if acc.Status != StatusActive || !acc.Schedulable {
+				continue
+			}
+			if !acc.IsOpenAICompatible() || !openAISchedulingPlatformMatchesAccount(ctx, acc, platform) {
+				continue
+			}
+			if compositePoolPlatformDenied(ctx, acc.Platform) {
+				continue
+			}
+			if selectedBeatsHigherPriorityIntentionally(acc) {
+				continue
+			}
+			if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, acc, requestedModel, requireCompact) {
+				continue
+			}
+			if source, ok := CompositeRouteSourceFromContext(ctx); ok && source == CompositeRouteSourceAccount {
+				if publicModel, modelOK := RequestedPublicModelFromContext(ctx); modelOK && !CompositeAccountMeetsClaimTier(ctx, acc, publicModel) {
+					continue
+				}
+			}
+			if requestedModel != "" && !openAISchedulingModelSupported(ctx, acc, requestedModel, requireCompact) {
+				continue
+			}
+			if !acc.SupportsOpenAIEndpointCapability(requiredCapability) {
+				continue
+			}
+			if requireCompact && openAICompactSupportTier(acc) == 0 {
+				continue
+			}
+			if vetoed, _ := openAIProfitControlVetoReason(ctx, acc); vetoed {
+				continue
+			}
+			if acc.IsOpenAI() {
+				if paused, _ := shouldAutoPauseOpenAIAccountByQuota(ctx, acc); paused {
+					continue
+				}
+			}
+			if acc.IsGrok() {
+				if paused, _ := shouldAutoPauseGrokAccountByQuota(acc); paused {
+					continue
+				}
+			}
+			if isOpenAIAccountTemporarilyUnavailable(acc, now) || s.isOpenAIAccountRequestRuntimeBlocked(acc, requestedModel) {
+				return true, false
+			}
+			// 缓存副本显示该高优先级账号健康，但它不在当前可调度快照中——可能刚被写入
+			// temp_unschedulable / rate_limit / overload，触发一次立即刷新确认。
+			if _, inSched := schedulableIDs[acc.ID]; !inSched {
+				needsRefresh = true
+			}
+		}
+		return false, needsRefresh
+	}
+
+	groupAccounts, ok := s.listActiveGroupAccountsCached(ctx, *groupID, false)
+	if !ok || len(groupAccounts) == 0 {
+		return false
+	}
+	matched, needsRefresh := checkGroupAccounts(groupAccounts)
+	if matched {
+		return true
+	}
+	if needsRefresh {
+		if freshAccounts, freshOK := s.listActiveGroupAccountsCached(ctx, *groupID, true); freshOK && len(freshAccounts) > 0 {
+			matched, _ = checkGroupAccounts(freshAccounts)
+			return matched
+		}
+	}
+	return false
 }
 
 func (s *OpenAIGatewayService) schedulingConfig() config.GatewaySchedulingConfig {

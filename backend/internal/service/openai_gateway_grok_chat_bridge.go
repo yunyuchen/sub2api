@@ -615,8 +615,9 @@ func (s *OpenAIGatewayService) forwardGrokChatCompletionsViaResponses(
 
 	if resp.StatusCode >= http.StatusBadRequest {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		grokMsg, upstreamDetail := grokOpsUpstreamErrorMessageAndDetail(s.cfg, resp.StatusCode, respBody, "xAI upstream returned status")
 		if upstreamMsg == "" {
-			upstreamMsg = fmt.Sprintf("xAI upstream returned status %d", resp.StatusCode)
+			upstreamMsg = grokMsg
 		}
 		contextFailover := newGrokContextLengthFailoverError(ctx, resp.StatusCode, resp.Header, respBody)
 		kind := "http_error"
@@ -633,6 +634,7 @@ func (s *OpenAIGatewayService) forwardGrokChatCompletionsViaResponses(
 			UpstreamRequestID:  firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
 			Kind:               kind,
 			Message:            upstreamMsg,
+			Detail:             upstreamDetail,
 		})
 		if contextFailover != nil {
 			return nil, contextFailover
